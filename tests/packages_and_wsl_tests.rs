@@ -173,11 +173,26 @@ fn wsl_boundary_separates_root_and_user_and_sets_utf8() {
     assert_eq!(recorded.len(), 3);
     for spec in &recorded {
         assert!(spec.env.contains(&("WSL_UTF8".into(), "1".into())));
+        assert_eq!(spec.args[4], "--exec");
+        assert!(!spec.args.iter().any(|a| a == "--"));
+        assert!(!spec.args[7].contains('\n'));
     }
+    assert!(recorded[0].args[7].contains("mode=\"${2:-644}\""));
     assert_eq!(recorded[0].args[3], "root");
     assert_eq!(recorded[0].stdin.as_deref(), Some(b"abc\n".as_slice()));
     assert_eq!(recorded[1].args[3], "mk");
     assert_eq!(recorded[2].args[3], "mk");
+
+    // Default mode 644 is enforced even when mode = None.
+    let runner_default_mode = MockRunner::new();
+    runner_default_mode.push_ok(b"");
+    let wsl_default = WslClient::new(&runner_default_mode, DEFAULT_DISTRO);
+    wsl_default
+        .write_file(FileOwner::User, "mk", "/home/mk/.bashrc", b"x\n", None)
+        .unwrap();
+    let rec_default = runner_default_mode.recorded();
+    assert!(rec_default[0].args[7].contains("mode=\"${2:-644}\""));
+    assert_eq!(rec_default[0].args.len(), 10); // sh -c <script> _ <path> (no empty mode arg)
 }
 
 #[test]
@@ -248,4 +263,27 @@ extra = ["Microsoft.PowerToys"]
     let report = winget::sync(&jp_runner, &plan.windows, false).unwrap();
     assert_eq!(report.up_to_date, vec!["Git.Git", "Microsoft.PowerToys"]);
     assert!(report.upgraded.is_empty());
+
+    // winget::is_installed requires exact ID token on a stdout line.
+    let list_runner = MockRunner::new();
+    list_runner.push_ok(b"No installed package found matching input criteria.");
+    assert!(!winget::is_installed(&list_runner, "Git.Git").unwrap());
+}
+
+#[test]
+fn debian_extrepo_check_ignores_bare_legacy_sources_names() {
+    let manifest = UserManifest::parse_str("", Path::new("envium.toml")).unwrap();
+    let plan = PackagePlan::from_manifest(&manifest);
+
+    let runner = MockRunner::new();
+    runner.push_ok(b""); // dpkg-query
+    runner.push_ok(b""); // missing extrepos
+    runner.push_ok(b""); // apt-get simulate
+    let wsl = WslClient::new(&runner, DEFAULT_DISTRO);
+    debian::sync(&wsl, "mk", &plan, true).unwrap();
+
+    let recorded = runner.recorded();
+    let extrepo_check_cmd = recorded[1].args.last().unwrap();
+    assert!(extrepo_check_cmd.contains("extrepo_docker-ce.sources"));
+    assert!(!extrepo_check_cmd.contains("/etc/apt/sources.list.d/docker-ce.sources"));
 }

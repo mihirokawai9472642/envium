@@ -163,4 +163,34 @@ fn self_update_rejects_checksum_mismatch_and_handles_404() {
     fs::write(&staged, b"swapped").unwrap();
     swap_executable(&paths.exe_path, &staged, &paths.old_exe_path).unwrap();
     assert_eq!(fs::read(&paths.exe_path).unwrap(), b"swapped");
+
+    // Partial download failure cleans up envium.exe.new.
+    struct FailingDownloadFetcher;
+    impl ReleaseFetcher for FailingDownloadFetcher {
+        fn fetch_latest_release(&self, _repo: &str) -> Result<ReleaseMetadata> {
+            Ok(ReleaseMetadata {
+                tag_name: "v0.3.0".into(),
+                assets: vec![
+                    ReleaseAsset {
+                        name: RELEASE_ASSET_NAME.into(),
+                        download_url: "https://example.invalid/bin".into(),
+                    },
+                    ReleaseAsset {
+                        name: CHECKSUM_ASSET_NAME.into(),
+                        download_url: "https://example.invalid/sums".into(),
+                    },
+                ],
+            })
+        }
+        fn download_text(&self, _url: &str) -> Result<String> {
+            Ok(format!("{}  {RELEASE_ASSET_NAME}\n", "a".repeat(64)))
+        }
+        fn download_to_file_with_sha256(&self, _url: &str, dest: &Path) -> Result<String> {
+            fs::write(dest, b"partial")?;
+            Err(EnviumError::Platform("network reset".into()))
+        }
+    }
+    let dl_err = run_self_update(&paths, "0.1.0", &FailingDownloadFetcher, false).unwrap_err();
+    assert!(dl_err.to_string().contains("network reset"));
+    assert!(!paths.bin_dir.join("envium.exe.new").exists());
 }

@@ -48,7 +48,7 @@ impl<'a, R: CommandRunner> WslClient<'a, R> {
         args: &[&str],
         stdin: Option<Vec<u8>>,
     ) -> Result<CommandOutput> {
-        let mut full_args = vec!["-d", &self.distro, "-u", user, "--"];
+        let mut full_args = vec!["-d", &self.distro, "-u", user, "--exec"];
         full_args.extend_from_slice(args);
         self.run_wsl(&full_args, stdin)
     }
@@ -139,17 +139,7 @@ impl<'a, R: CommandRunner> WslClient<'a, R> {
 
     /// Ensures the Linux user exists inside Debian (creating it as root if missing).
     pub fn ensure_user(&self, wsl_user: &str) -> Result<bool> {
-        let script = r#"set -eu
-if id -u "$1" >/dev/null 2>&1; then
-    exit 0
-fi
-if getent group sudo >/dev/null 2>&1; then
-    useradd -m -s /bin/bash -G sudo "$1"
-else
-    useradd -m -s /bin/bash "$1"
-fi
-printf 'CREATED\n'
-"#;
+        let script = r#"set -eu; if id -u "$1" >/dev/null 2>&1; then exit 0; fi; if getent group sudo >/dev/null 2>&1; then useradd -m -s /bin/bash -G sudo "$1"; else useradd -m -s /bin/bash "$1"; fi; printf 'CREATED\n'"#;
         let output = self.run_in_distro("root", &["sh", "-c", script, "_", wsl_user], None)?;
         output.ensure_success("wsl.exe ensure_user")?;
         Ok(output.stdout_str().lines().any(|l| l.trim() == "CREATED"))
@@ -157,16 +147,7 @@ printf 'CREATED\n'
 
     /// Ensures the Linux user belongs to the `docker` group when the group exists.
     pub fn ensure_docker_group(&self, wsl_user: &str) -> Result<bool> {
-        let script = r#"set -eu
-if ! getent group docker >/dev/null 2>&1; then
-    exit 0
-fi
-if id -nG "$1" | tr ' ' '\n' | grep -qx docker; then
-    exit 0
-fi
-usermod -aG docker "$1"
-printf 'ADDED\n'
-"#;
+        let script = r#"set -eu; if ! getent group docker >/dev/null 2>&1; then exit 0; fi; if id -nG "$1" | tr ' ' '\n' | grep -qx docker; then exit 0; fi; usermod -aG docker "$1"; printf 'ADDED\n'"#;
         let output = self.run_in_distro("root", &["sh", "-c", script, "_", wsl_user], None)?;
         output.ensure_success("wsl.exe ensure_docker_group")?;
         Ok(output.stdout_str().lines().any(|l| l.trim() == "ADDED"))
@@ -200,31 +181,12 @@ printf 'ADDED\n'
         mode: Option<&str>,
     ) -> Result<()> {
         let exec_user = effective_user(owner, wsl_user);
-        let script = r#"set -eu
-dst="$1"
-mode="$2"
-dir=$(dirname "$dst")
-if [ -L "$dir" ]; then
-    printf 'Refusing to write through symlinked parent directory: %s\n' "$dir" >&2
-    exit 1
-fi
-mkdir -p "$dir"
-if [ -L "$dst" ]; then
-    rm -f "$dst"
-fi
-tmp=$(mktemp "$dir/.envium.XXXXXX")
-cat > "$tmp"
-if [ -n "$mode" ]; then
-    chmod "$mode" "$tmp"
-fi
-mv -f "$tmp" "$dst"
-"#;
-        let mode_arg = mode.unwrap_or("");
-        let output = self.run_in_distro(
-            exec_user,
-            &["sh", "-c", script, "_", remote_path, mode_arg],
-            Some(bytes.to_vec()),
-        )?;
+        let script = r#"set -eu; dst="$1"; mode="${2:-644}"; dir=$(dirname "$dst"); if [ -L "$dir" ]; then printf 'Refusing to write through symlinked parent directory: %s\n' "$dir" >&2; exit 1; fi; mkdir -p "$dir"; if [ -L "$dst" ]; then rm -f "$dst"; fi; tmp=$(mktemp "$dir/.envium.XXXXXX"); cat > "$tmp"; chmod "$mode" "$tmp"; mv -f "$tmp" "$dst""#;
+        let mut args = vec!["sh", "-c", script, "_", remote_path];
+        if let Some(m) = mode {
+            args.push(m);
+        }
+        let output = self.run_in_distro(exec_user, &args, Some(bytes.to_vec()))?;
         output.ensure_success("wsl.exe write_file")
     }
 

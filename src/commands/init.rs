@@ -264,13 +264,43 @@ fn current_os_username() -> Option<String> {
 }
 
 fn install_self_binary(running_exe: &Path, paths: &EnviumPaths) -> Result<()> {
-    if !running_exe.is_file() || running_exe == paths.exe_path {
+    if !running_exe.is_file() || same_path(running_exe, &paths.exe_path) {
         return Ok(());
     }
     let staged = paths.bin_dir.join("envium.exe.init-tmp");
     fs::copy(running_exe, &staged)?;
     self_update::swap_executable(&paths.exe_path, &staged, &paths.old_exe_path)?;
     Ok(())
+}
+
+fn same_path(a: &Path, b: &Path) -> bool {
+    if a == b {
+        return true;
+    }
+    if let (Ok(ca), Ok(cb)) = (fs::canonicalize(a), fs::canonicalize(b)) {
+        if ca == cb {
+            return true;
+        }
+        #[cfg(windows)]
+        {
+            let sa = ca.to_string_lossy();
+            let sb = cb.to_string_lossy();
+            let sa = sa.strip_prefix(r"\\?\").unwrap_or(&sa);
+            let sb = sb.strip_prefix(r"\\?\").unwrap_or(&sb);
+            if sa.eq_ignore_ascii_case(sb) {
+                return true;
+            }
+        }
+    }
+    #[cfg(windows)]
+    {
+        let sa = a.to_string_lossy();
+        let sb = b.to_string_lossy();
+        if sa.eq_ignore_ascii_case(&sb) {
+            return true;
+        }
+    }
+    false
 }
 
 fn ensure_repo_cloned(runner: &dyn CommandRunner, repo_url: &str, repo_dir: &Path) -> Result<bool> {

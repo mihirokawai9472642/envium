@@ -120,12 +120,26 @@ impl CommandRunner for SystemCommandRunner {
         cmd.stderr(Stdio::piped());
 
         let mut child = cmd.spawn()?;
-        if let Some(input) = &spec.stdin {
-            if let Some(mut child_stdin) = child.stdin.take() {
-                child_stdin.write_all(input)?;
-            }
-        }
+        let writer_handle = if let Some(input) = &spec.stdin {
+            child.stdin.take().map(|mut child_stdin| {
+                let bytes = input.clone();
+                std::thread::spawn(move || -> std::io::Result<()> {
+                    match child_stdin.write_all(&bytes) {
+                        Ok(()) => Ok(()),
+                        Err(err) if err.kind() == std::io::ErrorKind::BrokenPipe => Ok(()),
+                        Err(err) => Err(err),
+                    }
+                })
+            })
+        } else {
+            None
+        };
         let output = child.wait_with_output()?;
+        if let Some(handle) = writer_handle {
+            handle
+                .join()
+                .map_err(|_| std::io::Error::other("stdin writer thread panicked"))??;
+        }
         Ok(CommandOutput {
             status_code: output.status.code().unwrap_or(-1),
             stdout: output.stdout,

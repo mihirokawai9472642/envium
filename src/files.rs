@@ -267,16 +267,25 @@ fn expand_windows_dest(raw: &str, win_dirs: &WindowsDirs) -> Result<PathBuf> {
     if let Some(rest) = norm.strip_prefix("~/") {
         return Ok(join_rel_path(&win_dirs.user_profile, rest));
     }
-    if let Some(rest) = norm.strip_prefix("%USERPROFILE%/") {
+    if let Some(rest) = strip_prefix_ascii_case(&norm, "%USERPROFILE%/") {
         return Ok(join_rel_path(&win_dirs.user_profile, rest));
     }
-    if let Some(rest) = norm.strip_prefix("%APPDATA%/") {
+    if let Some(rest) = strip_prefix_ascii_case(&norm, "%APPDATA%/") {
         return Ok(join_rel_path(&win_dirs.appdata, rest));
     }
-    if let Some(rest) = norm.strip_prefix("%LOCALAPPDATA%/") {
+    if let Some(rest) = strip_prefix_ascii_case(&norm, "%LOCALAPPDATA%/") {
         return Ok(join_rel_path(&win_dirs.local_appdata, rest));
     }
     Ok(PathBuf::from(trimmed))
+}
+
+fn strip_prefix_ascii_case<'a>(s: &'a str, prefix: &str) -> Option<&'a str> {
+    let head = s.get(..prefix.len())?;
+    if head.eq_ignore_ascii_case(prefix) {
+        Some(&s[prefix.len()..])
+    } else {
+        None
+    }
 }
 
 fn join_rel_path(base: &Path, rel: &str) -> PathBuf {
@@ -404,7 +413,7 @@ pub fn apply_files<R: CommandRunner>(
         }
 
         match &entry.dest {
-            DestLocation::Windows(path) => write_windows_file_atomic(path, &desired)?,
+            DestLocation::Windows(path) => atomic_write_file(path, &desired)?,
             DestLocation::Debian(remote_path) => {
                 wsl.write_file(
                     entry.owner,
@@ -433,7 +442,9 @@ fn read_windows_file(path: &Path) -> Result<Option<Vec<u8>>> {
     }
 }
 
-fn write_windows_file_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
+/// Atomically writes `bytes` to `path` via a sibling temporary file without
+/// leaving a gap where the destination file is missing.
+pub fn atomic_write_file(path: &Path, bytes: &[u8]) -> Result<()> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
     }
@@ -443,10 +454,39 @@ fn write_windows_file_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
         .unwrap_or_else(|| "file".to_string());
     let tmp = path.with_file_name(format!(".{file_name}.envium.tmp"));
     fs::write(&tmp, bytes)?;
-    if path.exists() {
-        fs::remove_file(path)?;
+
+    if let Err(err) = replace_file_atomic(&tmp, path) {
+        let _ = fs::remove_file(&tmp);
+        return Err(err);
     }
-    fs::rename(&tmp, path)?;
+    Ok(())
+}
+
+#[cfg(windows)]
+fn replace_file_atomic(src: &Path, dst: &Path) -> Result<()> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Storage::FileSystem::{
+        MoveFileExW, MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH,
+    };
+
+    let src_wide: Vec<u16> = src.as_os_str().encode_wide().chain(Some(0)).collect();
+    let dst_wide: Vec<u16> = dst.as_os_str().encode_wide().chain(Some(0)).collect();
+    let ok = unsafe {
+        MoveFileExW(
+            src_wide.as_ptr(),
+            dst_wide.as_ptr(),
+            MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
+        )
+    };
+    if ok == 0 {
+        return Err(std::io::Error::last_os_error().into());
+    }
+    Ok(())
+}
+
+#[cfg(not(windows))]
+fn replace_file_atomic(src: &Path, dst: &Path) -> Result<()> {
+    fs::rename(src, dst)?;
     Ok(())
 }
 

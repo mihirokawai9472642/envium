@@ -294,3 +294,47 @@ fn hooks_evaluate_watch_and_fail_fast() {
         .any(|w| w == ["-ExecutionPolicy", "Bypass"]));
     assert_eq!(win_calls[0].cwd.as_deref(), Some(tmp.path()));
 }
+
+#[test]
+fn explicit_windows_env_vars_are_case_insensitive_and_hooks_support_dir_watch() {
+    let tmp = TempDir::new().unwrap();
+    let (paths, win_dirs) = setup_dirs(&tmp);
+
+    let custom_src = paths.repo_dir.join("files/test.json");
+    fs::create_dir_all(custom_src.parent().unwrap()).unwrap();
+    fs::write(&custom_src, "{}\n").unwrap();
+
+    let manifest = UserManifest::parse_str(
+        r#"
+[[files]]
+src = "files/test.json"
+target = "windows"
+dest = "%AppData%/Zed/test.json"
+"#,
+        Path::new("envium.toml"),
+    )
+    .unwrap();
+
+    let entries = resolve_entries(&paths.repo_dir, &manifest, &win_dirs, "mk").unwrap();
+    assert_eq!(entries.len(), 1);
+    assert_eq!(
+        entries[0].dest,
+        DestLocation::Windows(win_dirs.appdata.join("Zed").join("test.json"))
+    );
+
+    let dir_hook = HookSpec {
+        name: "dir-watch".into(),
+        target: FileTarget::Debian,
+        user: FileOwner::User,
+        when: HookWhen::OnChange,
+        watch: vec!["debian/home/.config/".into()],
+        command: "echo changed".into(),
+    };
+    let mut changed = HashSet::new();
+    changed.insert("debian/home/.config/git/config".to_string());
+    assert!(should_run_hook(&dir_hook, &changed));
+
+    let mut unrelated = HashSet::new();
+    unrelated.insert("debian/home/.bashrc".to_string());
+    assert!(!should_run_hook(&dir_hook, &unrelated));
+}

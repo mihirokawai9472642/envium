@@ -217,7 +217,13 @@ pub fn run_self_update(
     fs::create_dir_all(&paths.bin_dir)?;
     let staged_exe = paths.bin_dir.join("envium.exe.new");
     let actual_sha256 =
-        fetcher.download_to_file_with_sha256(&binary_asset.download_url, &staged_exe)?;
+        match fetcher.download_to_file_with_sha256(&binary_asset.download_url, &staged_exe) {
+            Ok(hash) => hash,
+            Err(err) => {
+                let _ = fs::remove_file(&staged_exe);
+                return Err(err);
+            }
+        };
 
     if !actual_sha256.eq_ignore_ascii_case(&expected_sha256) {
         let _ = fs::remove_file(&staged_exe);

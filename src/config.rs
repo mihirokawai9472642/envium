@@ -69,20 +69,12 @@ impl MachineConfig {
     /// Atomically writes `config.toml` via a sibling temporary file.
     pub fn save(&self, path: &Path) -> Result<()> {
         self.validate(path)?;
-        if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent)?;
-        }
         let serialized =
             toml::to_string_pretty(self).map_err(|err| EnviumError::InvalidConfig {
                 path: path.to_path_buf(),
                 message: err.to_string(),
             })?;
-        let tmp_path = path.with_extension("toml.tmp");
-        fs::write(&tmp_path, serialized)?;
-        if path.exists() {
-            fs::remove_file(path)?;
-        }
-        fs::rename(&tmp_path, path)?;
+        crate::files::atomic_write_file(path, serialized.as_bytes())?;
         Ok(())
     }
 }

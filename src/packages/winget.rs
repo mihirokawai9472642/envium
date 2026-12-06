@@ -26,7 +26,11 @@ pub fn is_installed(runner: &dyn CommandRunner, id: &str) -> Result<bool> {
         "--accept-source-agreements",
         "--disable-interactivity",
     ]))?;
-    Ok(output.success())
+    Ok(output.success()
+        && output
+            .stdout_str()
+            .lines()
+            .any(|line| line_contains_exact_id(line, id)))
 }
 
 /// Installs a single exact winget package ID if missing. Returns true if installed now.
@@ -74,6 +78,11 @@ pub fn has_available_upgrade(runner: &dyn CommandRunner, id: &str) -> Result<boo
                 .iter()
                 .any(|tok| tok.chars().next().is_some_and(|c| c.is_ascii_digit()))
     }))
+}
+
+fn line_contains_exact_id(line: &str, id: &str) -> bool {
+    line.split_whitespace()
+        .any(|tok| tok.eq_ignore_ascii_case(id))
 }
 
 /// Installs missing explicit packages and upgrades non-self-updating packages.

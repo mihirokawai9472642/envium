@@ -178,7 +178,7 @@ fn find_missing_extrepos<R: CommandRunner>(
         .iter()
         .map(|name| {
             format!(
-                "if [ ! -f /etc/apt/sources.list.d/extrepo_{name}.sources ] && [ ! -f /etc/apt/sources.list.d/{name}.sources ]; then printf '%s\\n' '{name}'; fi"
+                "if [ ! -f /etc/apt/sources.list.d/extrepo_{name}.sources ] || grep -qi '^Enabled:[[:space:]]*no' /etc/apt/sources.list.d/extrepo_{name}.sources; then printf '%s\\n' '{name}'; fi"
             )
         })
         .collect();

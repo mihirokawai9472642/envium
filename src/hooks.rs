@@ -21,9 +21,12 @@ pub fn should_run_hook(hook: &HookSpec, changed_sources: &HashSet<String>) -> bo
             if hook.watch.is_empty() {
                 !changed_sources.is_empty()
             } else {
-                hook.watch
-                    .iter()
-                    .any(|w| changed_sources.contains(&normalize_slashes(w)))
+                hook.watch.iter().any(|w| {
+                    let norm = normalize_slashes(w);
+                    changed_sources.contains(&norm)
+                        || (norm.ends_with('/')
+                            && changed_sources.iter().any(|src| src.starts_with(&norm)))
+                })
             }
         }
     }

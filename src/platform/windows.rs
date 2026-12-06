@@ -9,6 +9,38 @@ use crate::platform::WindowsPlatform;
 #[derive(Debug, Default, Clone, Copy)]
 pub struct NativeWindowsPlatform;
 
+/// Appends `dir` to a semicolon-separated Windows `PATH` value if not already present.
+///
+/// Comparison ignores trailing `\`/`/` separators and ASCII casing. Returns `None` when
+/// no change is required.
+pub fn append_windows_path_entry(current: &str, dir: &str) -> Option<String> {
+    let trimmed_dir = dir.trim();
+    if trimmed_dir.is_empty() {
+        return None;
+    }
+    let target_norm = normalize_win_path_key(trimmed_dir);
+    let mut entries: Vec<String> = current
+        .split(';')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned)
+        .collect();
+
+    if entries
+        .iter()
+        .any(|entry| normalize_win_path_key(entry).eq_ignore_ascii_case(&target_norm))
+    {
+        return None;
+    }
+
+    entries.push(trimmed_dir.to_string());
+    Some(entries.join(";"))
+}
+
+fn normalize_win_path_key(raw: &str) -> String {
+    raw.trim().trim_end_matches(['\\', '/']).to_string()
+}
+
 #[cfg(windows)]
 mod imp {
     use std::ffi::OsStr;
@@ -48,7 +80,6 @@ mod imp {
 
     pub fn ensure_user_path_contains(dir: &Path) -> Result<bool> {
         let target = dir.to_string_lossy().into_owned();
-        let target_norm = normalize_win_path(&target);
 
         let subkey = to_wide("Environment");
         let value_name = to_wide("Path");
@@ -63,22 +94,9 @@ mod imp {
 
         let result = (|| -> Result<bool> {
             let current = read_reg_string(hkey, &value_name)?;
-            let mut entries: Vec<String> = current
-                .split(';')
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(ToOwned::to_owned)
-                .collect();
-
-            if entries
-                .iter()
-                .any(|entry| normalize_win_path(entry).eq_ignore_ascii_case(&target_norm))
-            {
+            let Some(updated) = super::append_windows_path_entry(&current, &target) else {
                 return Ok(false);
-            }
-
-            entries.push(target);
-            let updated = entries.join(";");
+            };
             let wide = to_wide(&updated);
             let byte_len = u32::try_from(wide.len() * std::mem::size_of::<u16>())
                 .map_err(|_| EnviumError::Platform("PATH exceeds u32 registry length".into()))?;
@@ -120,6 +138,8 @@ mod imp {
     }
 
     pub fn ssh_agent_pipe_exists() -> bool {
+        // On Windows, busy Named Pipes (ERROR_PIPE_BUSY) or access checks return non-NotFound errors,
+        // meaning the pipe object itself exists even when metadata() cannot open a read handle.
         match std::fs::metadata(r"\\.\pipe\openssh-ssh-agent") {
             Ok(_) => true,
             Err(err) => err.kind() != ErrorKind::NotFound,
@@ -240,10 +260,6 @@ mod imp {
             buf.pop();
         }
         Ok(String::from_utf16_lossy(&buf))
-    }
-
-    fn normalize_win_path(raw: &str) -> String {
-        raw.trim().trim_end_matches(['\\', '/']).to_string()
     }
 
     fn to_wide(s: &str) -> Vec<u16> {

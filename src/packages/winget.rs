@@ -5,6 +5,7 @@ use crate::runner::{CommandRunner, CommandSpec};
 pub const WINGET_EXE: &str = "winget.exe";
 const WINGET_NO_APPLICATIONS_FOUND: i32 = -1_978_335_212; // 0x8A150014
 const WINGET_UPDATE_NOT_APPLICABLE: i32 = -1_978_335_189; // 0x8A15002B
+const WINGET_PACKAGE_ALREADY_INSTALLED: i32 = -1_978_335_135; // 0x8A150061
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct WingetSyncReport {
@@ -26,11 +27,11 @@ pub fn is_installed(runner: &dyn CommandRunner, id: &str) -> Result<bool> {
         "--accept-source-agreements",
         "--disable-interactivity",
     ]))?;
+    let stdout = output.stdout_str().replace('\r', "\n");
     Ok(output.success()
-        && output
-            .stdout_str()
+        && stdout
             .lines()
-            .any(|line| line_contains_exact_id(line, id)))
+            .any(|line| line_contains_package_id(line, id)))
 }
 
 /// Installs a single exact winget package ID if missing. Returns true if installed now.
@@ -47,6 +48,12 @@ pub fn ensure_installed(runner: &dyn CommandRunner, id: &str) -> Result<bool> {
         "--accept-package-agreements",
         "--disable-interactivity",
     ]))?;
+    if matches!(
+        output.status_code,
+        WINGET_UPDATE_NOT_APPLICABLE | WINGET_PACKAGE_ALREADY_INSTALLED
+    ) {
+        return Ok(false);
+    }
     output.ensure_success("winget.exe install")?;
     Ok(true)
 }
@@ -66,10 +73,13 @@ pub fn has_available_upgrade(runner: &dyn CommandRunner, id: &str) -> Result<boo
     if !output.success() {
         return Ok(false);
     }
-    let stdout = output.stdout_str();
+    let stdout = output.stdout_str().replace('\r', "\n");
     Ok(stdout.lines().any(|line| {
         let tokens: Vec<&str> = line.split_whitespace().collect();
-        let Some(pos) = tokens.iter().position(|tok| tok.eq_ignore_ascii_case(id)) else {
+        let Some(pos) = tokens
+            .iter()
+            .position(|tok| token_matches_package_id(tok, id))
+        else {
             return false;
         };
         let trailing = &tokens[pos + 1..];
@@ -80,9 +90,23 @@ pub fn has_available_upgrade(runner: &dyn CommandRunner, id: &str) -> Result<boo
     }))
 }
 
-fn line_contains_exact_id(line: &str, id: &str) -> bool {
+fn line_contains_package_id(line: &str, id: &str) -> bool {
     line.split_whitespace()
-        .any(|tok| tok.eq_ignore_ascii_case(id))
+        .any(|tok| token_matches_package_id(tok, id))
+}
+
+fn token_matches_package_id(tok: &str, id: &str) -> bool {
+    if tok.eq_ignore_ascii_case(id) {
+        return true;
+    }
+    if let Some(prefix) = tok.strip_suffix('…').or_else(|| tok.strip_suffix("...")) {
+        return prefix.len() >= 8
+            && prefix.len() < id.len()
+            && id
+                .get(..prefix.len())
+                .is_some_and(|head| head.eq_ignore_ascii_case(prefix));
+    }
+    false
 }
 
 /// Installs missing explicit packages and upgrades non-self-updating packages.
@@ -109,8 +133,19 @@ pub fn sync(
                     "--accept-package-agreements",
                     "--disable-interactivity",
                 ]))?;
-                output.ensure_success("winget.exe install")?;
-                report.installed.push(pkg.id.clone());
+                if matches!(
+                    output.status_code,
+                    WINGET_UPDATE_NOT_APPLICABLE | WINGET_PACKAGE_ALREADY_INSTALLED
+                ) {
+                    if pkg.self_updating {
+                        report.skipped_self_updating.push(pkg.id.clone());
+                    } else {
+                        report.up_to_date.push(pkg.id.clone());
+                    }
+                } else {
+                    output.ensure_success("winget.exe install")?;
+                    report.installed.push(pkg.id.clone());
+                }
             }
             continue;
         }

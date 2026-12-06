@@ -3,10 +3,10 @@ use std::path::Path;
 use envium::manifest::{FileOwner, UserManifest};
 use envium::packages::{debian, winget, PackagePlan};
 use envium::paths::WindowsDirs;
-use envium::platform::MockWindowsPlatform;
+use envium::platform::{append_windows_path_entry, MockWindowsPlatform};
 use envium::runner::MockRunner;
 use envium::ssh_agent::{self, SshAgentProvider, SshAgentStatus};
-use envium::wsl::{WslClient, DEFAULT_DISTRO};
+use envium::wsl::{merge_wsl_conf, RemoteFileState, WslClient, DEFAULT_DISTRO};
 use envium::wsl_ssh::{WindowsSshExeBridge, WslSshBridge};
 use tempfile::TempDir;
 
@@ -327,20 +327,124 @@ fn debian_sync_updates_existing_extrepos_and_preserves_conffiles() {
 }
 
 #[test]
-fn wsl_batch_sha256_parses_hashes_symlinks_and_missing() {
+fn wsl_batch_file_state_parses_mode_hashes_symlinks_and_missing() {
     let runner = MockRunner::new();
     let hash_a = "a".repeat(64);
-    runner.push_ok(format!("{hash_a}\nSYMLINK\nMISSING\n").as_bytes());
+    runner.push_ok(format!("FILE 0755 {hash_a}\nSYMLINK\nMISSING\n").as_bytes());
     let wsl = WslClient::new(&runner, DEFAULT_DISTRO);
     let map = wsl
-        .batch_sha256(
+        .batch_file_state(
             FileOwner::User,
             "mk",
             &["/home/mk/.bashrc", "/home/mk/.link", "/home/mk/.missing"],
         )
         .unwrap();
-    assert_eq!(map["/home/mk/.bashrc"], Some(hash_a));
-    assert_eq!(map["/home/mk/.link"], Some("symlink".to_string()));
-    assert_eq!(map["/home/mk/.missing"], None);
+    assert_eq!(
+        map["/home/mk/.bashrc"],
+        RemoteFileState::Regular {
+            sha256: hash_a,
+            mode: "755".to_string()
+        }
+    );
+    assert_eq!(map["/home/mk/.link"], RemoteFileState::Symlink);
+    assert_eq!(map["/home/mk/.missing"], RemoteFileState::Missing);
     assert_eq!(runner.recorded().len(), 1);
+}
+
+#[test]
+fn winget_handles_truncated_ids_carriage_returns_and_already_installed_codes() {
+    let manifest = UserManifest::parse_str(
+        r#"
+[packages.windows]
+extra = ["KeeperSecurity.KeeperDesktop", "Vendor.LongApplicationIdentifierName"]
+"#,
+        Path::new("envium.toml"),
+    )
+    .unwrap();
+    let plan = PackagePlan::from_manifest(&manifest);
+
+    let runner = MockRunner::new();
+    // Git.Git: installed with carriage return spinner, no upgrade
+    runner.push_ok(b"   - \r\nGit.Git 2.47.0 winget\n");
+    runner.push_status(1, b"", b"");
+    // KeeperSecurity.KeeperDesktop: truncated table output with Unicode ellipsis `…` -> detected as installed + upgrade available
+    runner.push_ok("KeeperSecurity.KeeperD…  17.0  winget\n".as_bytes());
+    runner.push_ok("KeeperSecurity.KeeperD…  17.0  17.1  winget\n".as_bytes());
+    runner.push_ok(b""); // winget upgrade
+                         // Vendor.LongApplicationIdentifierName: missing in `list`, but `install` exits 0x8A150061 (already installed)
+    runner.push_status(1, b"", b"");
+    runner.push_status(-1_978_335_135, b"", b"");
+
+    let report = winget::sync(&runner, &plan.windows, false).unwrap();
+    assert_eq!(report.upgraded, vec!["KeeperSecurity.KeeperDesktop"]);
+    assert_eq!(
+        report.up_to_date,
+        vec!["Git.Git", "Vendor.LongApplicationIdentifierName"]
+    );
+}
+
+#[test]
+fn debian_sync_uses_dpkg_options_on_install_and_continues_on_extrepo_update_failure() {
+    let manifest = UserManifest::parse_str("", Path::new("envium.toml")).unwrap();
+    let plan = PackagePlan::from_manifest(&manifest);
+
+    let runner = MockRunner::new();
+    runner.push_ok(b"ca-certificates:installed\ngit:installed\n"); // curl & extrepo missing
+    runner.push_ok(b"docker-ce\n"); // docker-ce missing; github-cli & mise already enabled
+    runner.push_ok(b""); // bootstrap apt-get install
+    runner.push_ok(b""); // extrepo enable docker-ce
+    runner.push_status(1, b"", b"network glitch"); // extrepo update github-cli fails non-fatally
+    runner.push_ok(b""); // extrepo update mise succeeds
+    runner.push_ok(b""); // apt-get update
+    runner.push_ok(b""); // main apt-get install
+    runner.push_ok(b""); // apt-mark manual
+    runner.push_ok(b""); // simulate upgrade
+    runner.push_ok(b""); // apt-get upgrade -y
+
+    let wsl = WslClient::new(&runner, DEFAULT_DISTRO);
+    let report = debian::sync(&wsl, "mk", &plan, false).unwrap();
+    assert_eq!(report.failed_extrepo_updates, vec!["github-cli"]);
+    assert_eq!(report.updated_extrepos, vec!["mise"]);
+
+    let recorded = runner.recorded();
+    let bootstrap_cmd = recorded[2].args.last().unwrap();
+    let main_install_cmd = recorded[7].args.last().unwrap();
+    assert!(bootstrap_cmd.contains("--force-confdef") && bootstrap_cmd.contains("--force-confold"));
+    assert!(
+        main_install_cmd.contains("--force-confdef")
+            && main_install_cmd.contains("--force-confold")
+    );
+}
+
+#[test]
+fn wsl_merge_wsl_conf_and_windows_path_helper_preserve_existing_entries() {
+    let empty_conf = merge_wsl_conf(None, "mk");
+    assert_eq!(
+        empty_conf,
+        "# Managed by Envium.\n\n[boot]\nsystemd=true\n\n[user]\ndefault=mk\n"
+    );
+    assert_eq!(merge_wsl_conf(Some(&empty_conf), "mk"), empty_conf);
+
+    let custom = "[automount]\nenabled=true\n\n[boot]\nsystemd=false\nprotectBinfmt=true\n\n[interop]\nappendWindowsPath=false\n";
+    let merged = merge_wsl_conf(Some(custom), "mk");
+    assert!(merged.contains("[automount]\nenabled=true"));
+    assert!(merged.contains("[boot]\nsystemd=true\nprotectBinfmt=true"));
+    assert!(merged.contains("[interop]\nappendWindowsPath=false"));
+    assert!(merged.contains("[user]\ndefault=mk"));
+
+    assert_eq!(
+        append_windows_path_entry("", r"C:\Users\mk\.envium\bin"),
+        Some(r"C:\Users\mk\.envium\bin".to_string())
+    );
+    assert_eq!(
+        append_windows_path_entry(
+            r"C:\Windows\System32;c:\users\mk\.envium\bin\",
+            r"C:\Users\mk\.envium\bin"
+        ),
+        None
+    );
+    assert_eq!(
+        append_windows_path_entry(r"C:\Windows\System32", r"C:\Users\mk\.envium\bin"),
+        Some(r"C:\Windows\System32;C:\Users\mk\.envium\bin".to_string())
+    );
 }

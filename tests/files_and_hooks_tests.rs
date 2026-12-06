@@ -145,7 +145,8 @@ fn apply_creates_backups_for_windows_and_wsl_and_check_is_readonly() {
 
     // First: --check mode must NOT modify files or create backups.
     let check_runner = MockRunner::new();
-    check_runner.push_ok(b"0000000000000000000000000000000000000000000000000000000000000000\n"); // batch_sha256
+    check_runner
+        .push_ok(b"FILE 644 0000000000000000000000000000000000000000000000000000000000000000\n"); // batch_file_state
     check_runner.push_ok(b"old wsl content\n"); // read_file for debian/home/.bashrc
     let wsl_check = WslClient::new(&check_runner, DEFAULT_DISTRO);
     let check_report = apply_files(&paths, &entries, &[], &wsl_check, "mk", true).unwrap();
@@ -160,7 +161,7 @@ fn apply_creates_backups_for_windows_and_wsl_and_check_is_readonly() {
 
     // Second: real apply writes CRLF to Windows, LF via stdin to WSL, and backs up both.
     let runner = MockRunner::new();
-    runner.push_ok(b"0000000000000000000000000000000000000000000000000000000000000000\n"); // batch_sha256
+    runner.push_ok(b"FILE 644 0000000000000000000000000000000000000000000000000000000000000000\n"); // batch_file_state
     runner.push_ok(b"old wsl content\n"); // read_file for debian/home/.bashrc
     runner.push_ok(b""); // write_file for debian/home/.bashrc
     let wsl = WslClient::new(&runner, DEFAULT_DISTRO);
@@ -197,7 +198,7 @@ fn apply_skips_unchanged_by_sha256() {
     let manifest = UserManifest::parse_str("", Path::new("envium.toml")).unwrap();
     let entries = resolve_entries(&paths.repo_dir, &manifest, &win_dirs, "mk").unwrap();
     let runner = MockRunner::new();
-    runner.push_ok(format!("{expected_deb_hash}\n").as_bytes()); // batch_sha256 matches
+    runner.push_ok(format!("FILE 644 {expected_deb_hash}\n").as_bytes()); // batch_file_state matches
     let wsl = WslClient::new(&runner, DEFAULT_DISTRO);
     let report = apply_files(&paths, &entries, &[], &wsl, "mk", false).unwrap();
 
@@ -205,7 +206,7 @@ fn apply_skips_unchanged_by_sha256() {
     assert!(report.created.is_empty());
     assert!(report.updated.is_empty());
     assert!(report.backups.is_empty());
-    // Unchanged Debian file must NOT invoke read_file; only 1 batch_sha256 call happens.
+    // Unchanged Debian file must NOT invoke read_file; only 1 batch_file_state call happens.
     assert_eq!(runner.recorded().len(), 1);
 }
 
@@ -489,7 +490,7 @@ src = "debian/home"
 
     // 1. --check lists both deleted files without modifying disk
     let check_runner = MockRunner::new();
-    check_runner.push_ok(format!("{deb_hash}\n").as_bytes()); // batch_sha256
+    check_runner.push_ok(format!("FILE 644 {deb_hash}\n").as_bytes()); // batch_file_state
     check_runner.push_ok(
         b"/home/mk/.gemini/config/plugins/env-core/old/stale.sh\n/home/mk/.gemini/config/plugins/env-core/plugin.json\n",
     ); // list_files
@@ -506,7 +507,7 @@ src = "debian/home"
 
     // 2. Real apply backs up both, deletes stale Windows file + empty dir, and invokes WSL delete
     let apply_runner = MockRunner::new();
-    apply_runner.push_ok(format!("{deb_hash}\n").as_bytes()); // batch_sha256
+    apply_runner.push_ok(format!("FILE 644 {deb_hash}\n").as_bytes()); // batch_file_state
     apply_runner.push_ok(
         b"/home/mk/.gemini/config/plugins/env-core/old/stale.sh\n/home/mk/.gemini/config/plugins/env-core/plugin.json\n",
     ); // list_files
@@ -573,4 +574,127 @@ fn atomic_write_file_rejects_symlink_parent_and_replaces_symlink_dest() {
         .is_symlink());
     assert_eq!(fs::read(&link_dest).unwrap(), b"replaced");
     assert_eq!(fs::read(&real_file).unwrap(), b"untouched");
+}
+
+#[test]
+fn apply_detects_mode_drift_and_rejects_duplicate_dest_and_overwrites_readonly() {
+    let tmp = TempDir::new().unwrap();
+    let (paths, win_dirs) = setup_dirs(&tmp);
+
+    // 1. Duplicate resolved destination is rejected (convention vs [[files]]).
+    let f1 = paths.repo_dir.join("debian/home/.bashrc");
+    let f2 = paths.repo_dir.join("extra/alt_bashrc");
+    fs::create_dir_all(f1.parent().unwrap()).unwrap();
+    fs::create_dir_all(f2.parent().unwrap()).unwrap();
+    fs::write(&f1, "echo 1\n").unwrap();
+    fs::write(&f2, "echo 2\n").unwrap();
+    let conflict_manifest = UserManifest::parse_str(
+        r#"
+[[files]]
+src = "extra/alt_bashrc"
+target = "debian"
+dest = "~/.bashrc"
+"#,
+        Path::new("envium.toml"),
+    )
+    .unwrap();
+    let conflict_err =
+        resolve_entries(&paths.repo_dir, &conflict_manifest, &win_dirs, "mk").unwrap_err();
+    assert!(conflict_err.to_string().contains("conflicting destination"));
+
+    // 2. Debian mode drift (0644 -> 0755) is detected and re-written even when SHA-256 matches.
+    fs::remove_file(&f2).unwrap();
+    let script_src = paths.repo_dir.join("debian/home/.local/bin/tool.sh");
+    fs::create_dir_all(script_src.parent().unwrap()).unwrap();
+    fs::write(&script_src, "#!/bin/sh\necho ok\n").unwrap();
+    let script_hash = envium::files::sha256_hex(b"#!/bin/sh\necho ok\n");
+    let bash_hash = envium::files::sha256_hex(b"echo 1\n");
+
+    let mode_manifest = UserManifest::parse_str(
+        r#"
+[[files]]
+src = "debian/home/.local/bin/tool.sh"
+target = "debian"
+dest = "~/.local/bin/tool.sh"
+mode = "0755"
+"#,
+        Path::new("envium.toml"),
+    )
+    .unwrap();
+    let mode_entries = resolve_entries(&paths.repo_dir, &mode_manifest, &win_dirs, "mk").unwrap();
+    let runner = MockRunner::new();
+    runner.push_ok(format!("FILE 644 {bash_hash}\nFILE 644 {script_hash}\n").as_bytes());
+    runner.push_ok(b""); // write_file only for tool.sh with updated mode
+    let wsl = WslClient::new(&runner, DEFAULT_DISTRO);
+    let rep = apply_files(&paths, &mode_entries, &[], &wsl, "mk", false).unwrap();
+    assert_eq!(rep.unchanged, 1);
+    assert_eq!(rep.updated, vec!["Debian:/home/mk/.local/bin/tool.sh"]);
+    assert!(rep.backups.is_empty()); // content unchanged -> no redundant backup
+    assert!(rep.diffs[0]
+        .unified_diff
+        .contains("permissions changed: 644 -> 755"));
+    assert_eq!(runner.recorded().len(), 2);
+
+    // 3. atomic_write_file overwrites read-only destination files cleanly.
+    let ro_path = tmp.path().join("readonly/item.txt");
+    atomic_write_file(&ro_path, b"first").unwrap();
+    let mut perms = fs::metadata(&ro_path).unwrap().permissions();
+    perms.set_readonly(true);
+    fs::set_permissions(&ro_path, perms).unwrap();
+    atomic_write_file(&ro_path, b"second").unwrap();
+    assert_eq!(fs::read(&ro_path).unwrap(), b"second");
+
+    // 4. Hook error message falls back to stdout when stderr is empty.
+    let fail_runner = MockRunner::new();
+    fail_runner.push_status(1, b"stdout failure detail\n", b"");
+    let wsl_fail = WslClient::new(&fail_runner, DEFAULT_DISTRO);
+    let fail_hook = HookSpec {
+        name: "stdout-fail".into(),
+        target: FileTarget::Debian,
+        user: FileOwner::User,
+        when: HookWhen::Always,
+        watch: vec![],
+        command: "false".into(),
+    };
+    let hook_err = run_hooks(
+        &[fail_hook],
+        &HashSet::new(),
+        tmp.path(),
+        &fail_runner,
+        &wsl_fail,
+        "mk",
+        false,
+    )
+    .unwrap_err();
+    assert!(hook_err.to_string().contains("stdout failure detail"));
+}
+
+#[cfg(unix)]
+#[test]
+fn windows_apply_replaces_symlink_dest_even_when_content_matches() {
+    use std::os::unix::fs::symlink;
+
+    let tmp = TempDir::new().unwrap();
+    let (paths, win_dirs) = setup_dirs(&tmp);
+    let win_src = paths.repo_dir.join("windows/home/.wslconfig");
+    fs::create_dir_all(win_src.parent().unwrap()).unwrap();
+    fs::write(&win_src, "same\n").unwrap();
+
+    let outside = tmp.path().join("outside.txt");
+    fs::write(&outside, "same\r\n").unwrap();
+    let dest = win_dirs.user_profile.join(".wslconfig");
+    symlink(&outside, &dest).unwrap();
+
+    let manifest = UserManifest::parse_str("", Path::new("envium.toml")).unwrap();
+    let entries = resolve_entries(&paths.repo_dir, &manifest, &win_dirs, "mk").unwrap();
+    let runner = MockRunner::new();
+    let wsl = WslClient::new(&runner, DEFAULT_DISTRO);
+    let rep = apply_files(&paths, &entries, &[], &wsl, "mk", false).unwrap();
+
+    assert_eq!(rep.updated.len(), 1);
+    assert_eq!(rep.unchanged, 0);
+    assert!(!fs::symlink_metadata(&dest)
+        .unwrap()
+        .file_type()
+        .is_symlink());
 }

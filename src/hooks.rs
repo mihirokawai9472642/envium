@@ -74,10 +74,18 @@ pub fn run_hooks<R: CommandRunner>(
         };
 
         if !output.success() {
-            let stderr = output.stderr_str().trim().to_string();
+            let stderr = output.stderr_str();
+            let stdout = output.stdout_str();
+            let detail = if !stderr.trim().is_empty() {
+                stderr.trim().to_string()
+            } else if !stdout.trim().is_empty() {
+                stdout.trim().to_string()
+            } else {
+                "no output".to_string()
+            };
             return Err(EnviumError::HookFailed {
                 name: hook.name.clone(),
-                reason: format!("exit code {}: {stderr}", output.status_code),
+                reason: format!("exit code {}: {detail}", output.status_code),
             });
         }
 

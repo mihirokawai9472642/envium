@@ -8,7 +8,7 @@ use crate::commands::apply::{self, ApplyReport};
 use crate::commands::update::{self, UpdateReport};
 use crate::config::{is_valid_linux_username, MachineConfig};
 use crate::error::{EnviumError, Result};
-use crate::files;
+use crate::files::{self, ApplyFilesReport, DestLocation};
 use crate::manifest::UserManifest;
 use crate::packages::{winget, BASE_WINDOWS_PACKAGE_ID};
 use crate::paths::{EnviumPaths, WindowsDirs};
@@ -63,7 +63,7 @@ pub fn run(
         );
     }
     update::print_report(false, &report.update_report);
-    apply::print_report(false, &report.apply_report);
+    apply::print_report(false, &report.apply_report, true);
     println!(
         "init complete (PATH added: {}, repo cloned: {}, repo remote updated: {}, docker group added: {})",
         report.path_added,
@@ -123,19 +123,24 @@ pub fn run_with<R: CommandRunner + ?Sized>(
         wsl.install_distro()?;
         wsl_installed_now = true;
     }
-    if !wsl.is_ready()? {
-        return Err(EnviumError::WslRebootRequired(
-            "Debian is registered but not initialized yet. Reboot Windows if WSL was just enabled, or run `wsl -d Debian` once to finish first-time setup, then re-run `envium init`."
-                .to_string(),
-        ));
+    if let Err(detail) = wsl.check_ready()? {
+        return Err(EnviumError::WslRebootRequired(format!(
+            "Debian is registered but not initialized yet ({detail}). Reboot Windows if WSL was just enabled, or run `wsl -d Debian` once to finish first-time setup, then re-run `envium init`."
+        )));
     }
 
     let entries = files::resolve_entries(&paths.repo_dir, &manifest, win_dirs, &config.wsl_user)?;
-    let wslconfig_changed = deploy_wslconfig_early(paths, &entries, &wsl, &config.wsl_user)?;
+    let (early_report, manages_wsl_conf) =
+        deploy_early_wsl_files(paths, &entries, &wsl, &config.wsl_user)?;
 
     let user_created = wsl.ensure_user(&config.wsl_user)?;
-    let conf_changed = wsl.ensure_wsl_conf(&config.wsl_user)?;
-    if conf_changed || wslconfig_changed || !wsl.is_systemd_running()? {
+    let conf_changed = if manages_wsl_conf {
+        false
+    } else {
+        wsl.ensure_wsl_conf(&config.wsl_user, Some(&paths.backups_dir))?
+    };
+    let early_changed = !early_report.created.is_empty() || !early_report.updated.is_empty();
+    if conf_changed || early_changed || !wsl.is_systemd_running()? {
         wsl.shutdown()?;
         if !wsl.is_systemd_running()? {
             return Err(EnviumError::WslRebootRequired(
@@ -156,7 +161,17 @@ pub fn run_with<R: CommandRunner + ?Sized>(
     WindowsSshExeBridge.verify(&wsl, &config.wsl_user)?;
 
     eprintln!("==> Deploying files and running hooks...");
-    let apply_report = apply::run_with(&ApplyArgs { check: false }, paths, win_dirs, runner)?;
+    let apply_report = apply::run_with_preapplied(
+        &ApplyArgs { check: false },
+        paths,
+        win_dirs,
+        runner,
+        if early_changed {
+            Some(early_report)
+        } else {
+            None
+        },
+    )?;
 
     Ok(InitReport {
         path_added,
@@ -315,27 +330,29 @@ fn same_path(a: &Path, b: &Path) -> bool {
     false
 }
 
-fn deploy_wslconfig_early<R: CommandRunner>(
+fn deploy_early_wsl_files<R: CommandRunner>(
     paths: &EnviumPaths,
     entries: &[files::ResolvedFileEntry],
     wsl: &WslClient<'_, R>,
     wsl_user: &str,
-) -> Result<bool> {
-    let Some(entry) = entries
-        .iter()
-        .find(|e| e.src_rel == "windows/home/.wslconfig")
-    else {
-        return Ok(false);
-    };
-    let report = files::apply_files(
-        paths,
-        std::slice::from_ref(entry),
-        &[],
-        wsl,
-        wsl_user,
-        false,
-    )?;
-    Ok(!report.created.is_empty() || !report.updated.is_empty())
+) -> Result<(ApplyFilesReport, bool)> {
+    let mut manages_wsl_conf = false;
+    let mut early_entries = Vec::new();
+    for entry in entries {
+        let is_wslconfig = entry.src_rel == "windows/home/.wslconfig";
+        let is_wsl_conf = matches!(&entry.dest, DestLocation::Debian(p) if p == "/etc/wsl.conf");
+        if is_wsl_conf {
+            manages_wsl_conf = true;
+        }
+        if is_wslconfig || is_wsl_conf {
+            early_entries.push(entry.clone());
+        }
+    }
+    if early_entries.is_empty() {
+        return Ok((ApplyFilesReport::default(), false));
+    }
+    let report = files::apply_files(paths, &early_entries, &[], wsl, wsl_user, false)?;
+    Ok((report, manages_wsl_conf))
 }
 
 fn ensure_repo_cloned(

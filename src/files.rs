@@ -1,6 +1,7 @@
 use std::collections::{BTreeMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use chrono::Local;
 use sha2::{Digest, Sha256};
@@ -13,7 +14,7 @@ use crate::manifest::{
 };
 use crate::paths::{EnviumPaths, WindowsDirs};
 use crate::runner::CommandRunner;
-use crate::wsl::WslClient;
+use crate::wsl::{RemoteFileState, WslClient};
 
 pub const MAX_BACKUP_GENERATIONS: usize = 10;
 
@@ -109,6 +110,25 @@ pub fn resolve_entries(
             None => resolve_convention_entry(&norm_src, src_abs, win_dirs, wsl_user)?,
         };
         entries.push(entry);
+    }
+
+    let mut seen_dests = BTreeMap::<String, String>::new();
+    for entry in &entries {
+        let key = match &entry.dest {
+            DestLocation::Windows(p) => format!("windows:{}", normalize_windows_cmp_key(p)),
+            DestLocation::Debian(p) => {
+                format!("debian:{}", normalize_slashes(p).trim_end_matches('/'))
+            }
+        };
+        if let Some(prev_src) = seen_dests.insert(key, entry.src_rel.clone()) {
+            return Err(EnviumError::InvalidManifest {
+                path: repo_dir.join("envium.toml"),
+                message: format!(
+                    "conflicting destination for `{prev_src}` and `{}`",
+                    entry.src_rel
+                ),
+            });
+        }
     }
 
     Ok(entries)
@@ -516,13 +536,22 @@ fn normalize_to_lf(bytes: &[u8]) -> Vec<u8> {
     out
 }
 
+pub fn normalize_octal_mode(mode: &str) -> String {
+    let trimmed = mode.trim().trim_start_matches('0');
+    if trimmed.is_empty() {
+        "0".to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
+
 pub fn sha256_hex(bytes: &[u8]) -> String {
     let mut hasher = Sha256::new();
     hasher.update(bytes);
     hex::encode(hasher.finalize())
 }
 
-/// Deploys all resolved files to Windows and WSL with SHA-256 comparison, unified backups,
+/// Deploys all resolved files to Windows and WSL with SHA-256 + mode comparison, unified backups,
 /// and optional pruning inside declared `[[sync_dirs]]`.
 pub fn apply_files<R: CommandRunner>(
     paths: &EnviumPaths,
@@ -546,36 +575,48 @@ pub fn apply_files<R: CommandRunner>(
             }
         }
     }
-    let user_hashes = wsl.batch_sha256(FileOwner::User, wsl_user, &user_debian_paths)?;
-    let root_hashes = wsl.batch_sha256(FileOwner::Root, wsl_user, &root_debian_paths)?;
+    let user_states = wsl.batch_file_state(FileOwner::User, wsl_user, &user_debian_paths)?;
+    let root_states = wsl.batch_file_state(FileOwner::Root, wsl_user, &root_debian_paths)?;
 
     for entry in entries {
         let raw_src = fs::read(&entry.src_abs)?;
         let desired = apply_line_ending(&raw_src, entry.line_ending);
         let desired_hash = sha256_hex(&desired);
+        let expected_mode = normalize_octal_mode(entry.mode.as_deref().unwrap_or("644"));
+        let mut mode_only_from: Option<String> = None;
 
         let existing = match &entry.dest {
             DestLocation::Windows(path) => {
+                let is_symlink = matches!(
+                    fs::symlink_metadata(path),
+                    Ok(meta) if meta.file_type().is_symlink()
+                );
                 let bytes = read_windows_file(path)?;
-                if let Some(current) = &bytes {
-                    if sha256_hex(current) == desired_hash {
-                        report.unchanged += 1;
-                        continue;
+                if !is_symlink {
+                    if let Some(current) = &bytes {
+                        if sha256_hex(current) == desired_hash {
+                            report.unchanged += 1;
+                            continue;
+                        }
                     }
                 }
                 bytes
             }
             DestLocation::Debian(remote_path) => {
-                let hashes = match entry.owner {
-                    FileOwner::User => &user_hashes,
-                    FileOwner::Root => &root_hashes,
+                let states = match entry.owner {
+                    FileOwner::User => &user_states,
+                    FileOwner::Root => &root_states,
                 };
-                match hashes.get(remote_path.as_str()) {
-                    Some(Some(current_hash)) if current_hash == &desired_hash => {
-                        report.unchanged += 1;
-                        continue;
+                match states.get(remote_path.as_str()) {
+                    Some(RemoteFileState::Regular { sha256, mode }) if sha256 == &desired_hash => {
+                        if mode == &expected_mode {
+                            report.unchanged += 1;
+                            continue;
+                        }
+                        mode_only_from = Some(mode.clone());
+                        Some(desired.clone())
                     }
-                    Some(None) => None,
+                    Some(RemoteFileState::Missing) => None,
                     _ => wsl.read_file(entry.owner, wsl_user, remote_path)?,
                 }
             }
@@ -592,12 +633,19 @@ pub fn apply_files<R: CommandRunner>(
             FileChangeAction::Create
         };
 
-        let unified_diff = format_diff(
-            existing.as_deref().unwrap_or(&[]),
-            &desired,
-            &dest_display,
-            &entry.src_rel,
-        );
+        let unified_diff = if let Some(old_mode) = &mode_only_from {
+            format!(
+                "--- {dest_display} (mode {old_mode})\n+++ {} (mode {expected_mode})\n@@ permissions changed: {old_mode} -> {expected_mode} @@\n",
+                entry.src_rel
+            )
+        } else {
+            format_diff(
+                existing.as_deref().unwrap_or(&[]),
+                &desired,
+                &dest_display,
+                &entry.src_rel,
+            )
+        };
 
         report.diffs.push(FileDiff {
             src_rel: entry.src_rel.clone(),
@@ -616,13 +664,15 @@ pub fn apply_files<R: CommandRunner>(
             continue;
         }
 
-        if let Some(old_bytes) = existing {
-            let backup_path = join_rel_path(&backup_root, &entry.backup_rel);
-            if let Some(parent) = backup_path.parent() {
-                fs::create_dir_all(parent)?;
+        if mode_only_from.is_none() {
+            if let Some(old_bytes) = existing {
+                let backup_path = join_rel_path(&backup_root, &entry.backup_rel);
+                if let Some(parent) = backup_path.parent() {
+                    fs::create_dir_all(parent)?;
+                }
+                fs::write(&backup_path, old_bytes)?;
+                report.backups.push(backup_path);
             }
-            fs::write(&backup_path, old_bytes)?;
-            report.backups.push(backup_path);
         }
 
         match &entry.dest {
@@ -662,6 +712,20 @@ pub fn apply_files<R: CommandRunner>(
     }
 
     Ok(report)
+}
+
+/// Writes a single backup file under a unique timestamped directory inside `backups_dir`
+/// and enforces `MAX_BACKUP_GENERATIONS`.
+pub fn write_backup_file(backups_dir: &Path, backup_rel: &str, bytes: &[u8]) -> Result<PathBuf> {
+    let base_ts = Local::now().format("%Y%m%d-%H%M%S-%3f").to_string();
+    let backup_root = unique_backup_dir(backups_dir, &base_ts);
+    let backup_path = join_rel_path(&backup_root, backup_rel);
+    if let Some(parent) = backup_path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    fs::write(&backup_path, bytes)?;
+    prune_old_backups(backups_dir, MAX_BACKUP_GENERATIONS)?;
+    Ok(backup_path)
 }
 
 fn unique_backup_dir(backups_dir: &Path, base_ts: &str) -> PathBuf {
@@ -843,6 +907,7 @@ fn collect_windows_files_recursive(dir: &Path, out: &mut Vec<PathBuf>) -> Result
 }
 
 fn delete_windows_file_and_prune_empty_dirs(file_path: &Path, stop_dir: &Path) -> Result<()> {
+    clear_readonly_if_regular(file_path)?;
     fs::remove_file(file_path)?;
     let stop_key = normalize_windows_cmp_key(stop_dir);
     let mut cur = file_path.parent();
@@ -858,6 +923,31 @@ fn delete_windows_file_and_prune_empty_dirs(file_path: &Path, stop_dir: &Path) -
     Ok(())
 }
 
+fn clear_readonly_if_regular(path: &Path) -> Result<()> {
+    let Ok(meta) = fs::symlink_metadata(path) else {
+        return Ok(());
+    };
+    if meta.file_type().is_symlink() {
+        return Ok(());
+    }
+    let mut perms = meta.permissions();
+    if !perms.readonly() {
+        return Ok(());
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        perms.set_mode(perms.mode() | 0o200);
+    }
+    #[cfg(not(unix))]
+    #[allow(clippy::permissions_set_readonly_false)]
+    {
+        perms.set_readonly(false);
+    }
+    fs::set_permissions(path, perms)?;
+    Ok(())
+}
+
 fn read_windows_file(path: &Path) -> Result<Option<Vec<u8>>> {
     match fs::read(path) {
         Ok(bytes) => Ok(Some(bytes)),
@@ -869,6 +959,8 @@ fn read_windows_file(path: &Path) -> Result<Option<Vec<u8>>> {
 /// Atomically writes `bytes` to `path` via a sibling temporary file without
 /// leaving a gap where the destination file is missing.
 pub fn atomic_write_file(path: &Path, bytes: &[u8]) -> Result<()> {
+    static TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
     if let Some(parent) = path.parent() {
         if let Ok(meta) = fs::symlink_metadata(parent) {
             if meta.file_type().is_symlink() {
@@ -883,13 +975,19 @@ pub fn atomic_write_file(path: &Path, bytes: &[u8]) -> Result<()> {
     if let Ok(meta) = fs::symlink_metadata(path) {
         if meta.file_type().is_symlink() {
             fs::remove_file(path)?;
+        } else {
+            clear_readonly_if_regular(path)?;
         }
     }
     let file_name = path
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_else(|| "file".to_string());
-    let tmp = path.with_file_name(format!(".{file_name}.envium.tmp"));
+    let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp = path.with_file_name(format!(
+        ".{file_name}.envium.{}.{seq}.tmp",
+        std::process::id()
+    ));
     fs::write(&tmp, bytes)?;
 
     if let Err(err) = replace_file_atomic(&tmp, path) {

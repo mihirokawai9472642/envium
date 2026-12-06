@@ -408,6 +408,90 @@ fn init_updates_mismatched_origin_remote_url_and_deploys_wslconfig_before_shutdo
     assert!(recorded
         .iter()
         .any(|c| c.program == "wsl.exe" && c.args.iter().any(|a| a == "--shutdown")));
+    assert!(report
+        .apply_report
+        .files
+        .changed_sources
+        .contains("windows/home/.wslconfig"));
+    assert!(report
+        .apply_report
+        .files
+        .created
+        .iter()
+        .any(|d| d.ends_with(".wslconfig")));
+}
+
+#[test]
+fn init_triggers_hook_watching_early_wslconfig() {
+    let tmp = TempDir::new().unwrap();
+    let (paths, win_dirs) = setup_env_with_repo(&tmp);
+    fs::write(
+        paths.repo_dir.join("envium.toml"),
+        r#"
+[[hooks]]
+name = "watch-wslconfig"
+target = "windows"
+when = "on-change"
+watch = ["windows/home/.wslconfig"]
+command = "Write-Output wslconfig-updated"
+"#,
+    )
+    .unwrap();
+    let platform = MockWindowsPlatform::new(win_dirs.clone());
+    let args = InitArgs {
+        non_interactive: true,
+        repo_url: Some("git@github.com:example/mk.envium.git".into()),
+        wsl_user: Some("mk".into()),
+        ssh_agent: Some(SshAgentProvider::OnePassword),
+    };
+
+    let runner = MockRunner::new();
+    runner.push_ok(b"Git.Git");
+    runner.push_ok(b"AgileBits.1Password");
+    runner.push_ok(b"256 SHA256:k key\n");
+    runner.push_ok(b"git@github.com:example/mk.envium.git\n"); // git remote get-url origin
+    runner.push_ok(b""); // git config core.sshCommand
+    runner.push_ok(b"Debian\n");
+    runner.push_ok(b""); // is_ready
+    runner.push_ok(b""); // ensure_user
+    runner.push_ok(b"# Managed by Envium.\n\n[boot]\nsystemd=true\n\n[user]\ndefault=mk\n"); // read /etc/wsl.conf
+    runner.push_ok(b""); // wsl --shutdown
+    runner.push_ok(b""); // is_systemd_running
+    runner.push_ok(b"Git.Git");
+    runner.push_status(1, b"", b"");
+    runner.push_ok(b"ca-certificates:installed\ncurl:installed\ngit:installed\nextrepo:installed\ndocker-ce:installed\ndocker-ce-cli:installed\ncontainerd.io:installed\ndocker-buildx-plugin:installed\ndocker-compose-plugin:installed\ngh:installed\nmise:installed\n");
+    runner.push_ok(b"");
+    runner.push_ok(b""); // extrepo update x3
+    runner.push_ok(b"");
+    runner.push_ok(b"");
+    runner.push_ok(b""); // apt update
+    runner.push_ok(b""); // apt-mark manual
+    runner.push_ok(b""); // simulate
+    runner.push_ok(b""); // upgrade
+    runner.push_ok(b""); // docker group
+    runner.push_ok(b""); // ssh bridge verify
+    runner.push_ok(b"MISSING\n"); // apply batch_file_state (.bashrc)
+    runner.push_ok(b""); // write .bashrc
+    runner.push_ok(b"wslconfig-updated\n"); // watch-wslconfig hook
+
+    let report = init::run_with(
+        &args,
+        &paths,
+        &win_dirs,
+        None,
+        &platform,
+        &runner,
+        &NoReleaseFetcher,
+    )
+    .unwrap();
+    assert_eq!(report.apply_report.hooks.executed, vec!["watch-wslconfig"]);
+    assert_eq!(
+        report.apply_report.hooks.outputs,
+        vec![(
+            "watch-wslconfig".to_string(),
+            "wslconfig-updated\n".to_string()
+        )]
+    );
 }
 
 #[test]

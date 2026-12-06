@@ -25,6 +25,15 @@ jobs:
 
       - uses: Swatinem/rust-cache@v2
 
+      - name: Verify tag matches Cargo.toml version
+        run: |
+          tag_version="${GITHUB_REF_NAME#v}"
+          cargo_version=$(sed -nE 's/^version[[:space:]]*=[[:space:]]*"([^"]+)".*/\1/p' Cargo.toml | head -n1)
+          if [ "$tag_version" != "$cargo_version" ]; then
+            echo "Release tag '$GITHUB_REF_NAME' ($tag_version) does not match Cargo.toml version '$cargo_version'" >&2
+            exit 1
+          fi
+
       - name: Verify tests and Windows build
         run: |
           cargo test

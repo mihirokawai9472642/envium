@@ -22,7 +22,7 @@ pub fn run(
     runner: &dyn CommandRunner,
 ) -> Result<()> {
     let report = run_with(args, paths, win_dirs, runner)?;
-    print_report(args.check, &report);
+    print_report(args.check, &report, false);
     Ok(())
 }
 
@@ -33,6 +33,16 @@ pub fn run_with<R: CommandRunner + ?Sized>(
     win_dirs: &WindowsDirs,
     runner: &R,
 ) -> Result<ApplyReport> {
+    run_with_preapplied(args, paths, win_dirs, runner, None)
+}
+
+pub(crate) fn run_with_preapplied<R: CommandRunner + ?Sized>(
+    args: &ApplyArgs,
+    paths: &EnviumPaths,
+    win_dirs: &WindowsDirs,
+    runner: &R,
+    preapplied: Option<ApplyFilesReport>,
+) -> Result<ApplyReport> {
     let config = MachineConfig::load(&paths.config_path)?;
     let manifest = UserManifest::load(&paths.manifest_path())?;
     let entries = files::resolve_entries(&paths.repo_dir, &manifest, win_dirs, &config.wsl_user)?;
@@ -40,7 +50,7 @@ pub fn run_with<R: CommandRunner + ?Sized>(
         files::resolve_sync_dirs(&paths.repo_dir, &manifest, win_dirs, &config.wsl_user)?;
     let wsl = WslClient::new(&runner, &config.distro);
 
-    let files_report = files::apply_files(
+    let mut files_report = files::apply_files(
         paths,
         &entries,
         &sync_dirs,
@@ -48,6 +58,9 @@ pub fn run_with<R: CommandRunner + ?Sized>(
         &config.wsl_user,
         args.check,
     )?;
+    if let Some(early) = preapplied {
+        merge_preapplied_report(&mut files_report, early);
+    }
     let hooks_report = hooks::run_hooks(
         &manifest.hooks,
         &files_report.changed_sources,
@@ -64,7 +77,24 @@ pub fn run_with<R: CommandRunner + ?Sized>(
     })
 }
 
-pub(crate) fn print_report(check_only: bool, report: &ApplyReport) {
+fn merge_preapplied_report(target: &mut ApplyFilesReport, early: ApplyFilesReport) {
+    let mut newly_merged = 0usize;
+    for diff in early.diffs {
+        if target.changed_sources.insert(diff.src_rel.clone()) {
+            newly_merged += 1;
+            match diff.action {
+                FileChangeAction::Create => target.created.push(diff.dest_display.clone()),
+                FileChangeAction::Update => target.updated.push(diff.dest_display.clone()),
+                FileChangeAction::Delete => target.deleted.push(diff.dest_display.clone()),
+            }
+            target.diffs.push(diff);
+        }
+    }
+    target.backups.extend(early.backups);
+    target.unchanged = target.unchanged.saturating_sub(newly_merged);
+}
+
+pub(crate) fn print_report(check_only: bool, report: &ApplyReport, suppress_wslconfig_note: bool) {
     let prefix = if check_only { "[check] " } else { "" };
     for diff in &report.files.diffs {
         match diff.action {
@@ -93,11 +123,12 @@ pub(crate) fn print_report(check_only: bool, report: &ApplyReport) {
     }
     for name in &report.hooks.executed {
         println!("ran hook: {name}");
-    }
-    for (name, stdout) in &report.hooks.outputs {
-        println!("hook output ({name}):");
-        for line in stdout.lines() {
-            println!("  {line}");
+        for (out_name, stdout) in &report.hooks.outputs {
+            if out_name == name {
+                for line in stdout.lines() {
+                    println!("  | {line}");
+                }
+            }
         }
     }
     println!(
@@ -113,6 +144,7 @@ pub(crate) fn print_report(check_only: bool, report: &ApplyReport) {
         }
     );
     if !check_only
+        && !suppress_wslconfig_note
         && report
             .files
             .changed_sources

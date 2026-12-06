@@ -70,7 +70,7 @@ pub(crate) fn print_report(check_only: bool, report: &UpdateReport) {
             println!("{prefix}self-update: {current} -> {latest} available");
         }
         SelfUpdateStatus::Updated { from, to } => {
-            println!("self-update: upgraded Envium {from} -> {to}");
+            println!("self-update: upgraded Envium {from} -> {to} (new version takes effect on next invocation)");
         }
         SelfUpdateStatus::NoReleasePublished => {
             println!("{prefix}self-update: no published GitHub release found; continuing");
@@ -103,10 +103,17 @@ pub(crate) fn print_report(check_only: bool, report: &UpdateReport) {
             report.winget.up_to_date.len(),
         );
         println!(
-            "debian: {} installed, {} extrepos enabled, {} upgraded",
+            "debian: {} installed, {} extrepos enabled, {} extrepos updated, {} upgraded",
             report.debian.installed_packages.len(),
             report.debian.enabled_extrepos.len(),
+            report.debian.updated_extrepos.len(),
             report.debian.upgraded_packages.len(),
         );
+        if !report.debian.failed_extrepo_updates.is_empty() {
+            eprintln!(
+                "Warning: `extrepo update` failed for: {}",
+                report.debian.failed_extrepo_updates.join(", ")
+            );
+        }
     }
 }

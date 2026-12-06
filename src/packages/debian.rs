@@ -6,6 +6,9 @@ use crate::packages::PackagePlan;
 use crate::runner::CommandRunner;
 use crate::wsl::WslClient;
 
+const DPKG_NONINTERACTIVE_OPTS: &str =
+    r#"-o Dpkg::Options::="--force-confdef" -o Dpkg::Options::="--force-confold""#;
+
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct DebianSyncReport {
     pub missing_packages: Vec<String>,
@@ -14,6 +17,7 @@ pub struct DebianSyncReport {
     pub installed_packages: Vec<String>,
     pub enabled_extrepos: Vec<String>,
     pub updated_extrepos: Vec<String>,
+    pub failed_extrepo_updates: Vec<String>,
     pub upgraded_packages: Vec<String>,
 }
 
@@ -68,7 +72,7 @@ pub fn sync<R: CommandRunner>(
             wsl,
             wsl_user,
             &format!(
-                "DEBIAN_FRONTEND=noninteractive apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y {}",
+                "DEBIAN_FRONTEND=noninteractive apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y {DPKG_NONINTERACTIVE_OPTS} {}",
                 missing_bootstrap.join(" ")
             ),
         )?;
@@ -85,15 +89,21 @@ pub fn sync<R: CommandRunner>(
         report.enabled_extrepos.push(repo_name.clone());
     }
 
-    // Refresh already-enabled extrepo metadata and keys before `apt-get update`.
+    // Refresh already-enabled extrepo metadata and keys before `apt-get update` (warn-only on failure).
     for repo_name in &plan.debian_extrepos {
         if !missing_extrepos.contains(repo_name) {
-            run_root_shell(
-                wsl,
-                wsl_user,
-                &format!("DEBIAN_FRONTEND=noninteractive extrepo update {repo_name}"),
-            )?;
-            report.updated_extrepos.push(repo_name.clone());
+            let cmd = format!("DEBIAN_FRONTEND=noninteractive extrepo update {repo_name}");
+            let output = wsl.run_shell(FileOwner::Root, wsl_user, &cmd)?;
+            if output.success() {
+                report.updated_extrepos.push(repo_name.clone());
+            } else {
+                eprintln!(
+                    "Warning: `extrepo update {repo_name}` failed (exit {}): {}; continuing",
+                    output.status_code,
+                    output.stderr_str().trim()
+                );
+                report.failed_extrepo_updates.push(repo_name.clone());
+            }
         }
     }
 
@@ -116,7 +126,7 @@ pub fn sync<R: CommandRunner>(
             wsl,
             wsl_user,
             &format!(
-                "DEBIAN_FRONTEND=noninteractive apt-get install -y {}",
+                "DEBIAN_FRONTEND=noninteractive apt-get install -y {DPKG_NONINTERACTIVE_OPTS} {}",
                 missing_main.join(" ")
             ),
         )?;
@@ -137,7 +147,7 @@ pub fn sync<R: CommandRunner>(
     run_root_shell(
         wsl,
         wsl_user,
-        r#"DEBIAN_FRONTEND=noninteractive apt-get upgrade -y -o Dpkg::Options::="--force-confdef" -o Dpkg::Options::="--force-confold""#,
+        &format!("DEBIAN_FRONTEND=noninteractive apt-get upgrade -y {DPKG_NONINTERACTIVE_OPTS}"),
     )?;
     report.upgraded_packages = upgradable_before;
 

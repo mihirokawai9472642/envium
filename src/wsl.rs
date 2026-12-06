@@ -1,11 +1,20 @@
 use std::collections::BTreeMap;
+use std::path::Path;
 
 use crate::error::{EnviumError, Result};
+use crate::files::{normalize_octal_mode, write_backup_file};
 use crate::manifest::FileOwner;
 use crate::runner::{CommandOutput, CommandRunner, CommandSpec};
 
 pub const DEFAULT_DISTRO: &str = "Debian";
 const WSL_MISSING_FILE_EXIT: i32 = 42;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RemoteFileState {
+    Missing,
+    Symlink,
+    Regular { sha256: String, mode: String },
+}
 
 /// Boundary client for all `wsl.exe` invocations.
 ///
@@ -96,10 +105,28 @@ impl<'a, R: CommandRunner> WslClient<'a, R> {
         output.ensure_success("wsl.exe --terminate")
     }
 
+    /// Checks whether the distribution is initialized and accepts root commands,
+    /// returning `Ok(Err(reason))` when `wsl.exe` fails so callers can surface details.
+    pub fn check_ready(&self) -> Result<std::result::Result<(), String>> {
+        let output = self.run_in_distro("root", &["true"], None)?;
+        if output.success() {
+            return Ok(Ok(()));
+        }
+        let stderr = output.stderr_str();
+        let stdout = output.stdout_str();
+        let detail = if !stderr.trim().is_empty() {
+            stderr.trim().to_string()
+        } else if !stdout.trim().is_empty() {
+            stdout.trim().to_string()
+        } else {
+            format!("exit code {}", output.status_code)
+        };
+        Ok(Err(detail))
+    }
+
     /// Returns true if the distribution is initialized and accepts root commands.
     pub fn is_ready(&self) -> Result<bool> {
-        let output = self.run_in_distro("root", &["true"], None)?;
-        Ok(output.success())
+        Ok(self.check_ready()?.is_ok())
     }
 
     /// Checks whether systemd is active as PID 1 inside the distribution.
@@ -121,13 +148,19 @@ impl<'a, R: CommandRunner> WslClient<'a, R> {
         Ok(false)
     }
 
-    /// Ensures `/etc/wsl.conf` enables systemd and pins the default user.
-    pub fn ensure_wsl_conf(&self, wsl_user: &str) -> Result<bool> {
-        let expected =
-            format!("# Managed by Envium.\n\n[boot]\nsystemd=true\n\n[user]\ndefault={wsl_user}\n");
+    /// Ensures `/etc/wsl.conf` enables systemd and pins the default user while preserving
+    /// any existing unrelated sections/keys and backing up the previous file when changed.
+    pub fn ensure_wsl_conf(&self, wsl_user: &str, backups_dir: Option<&Path>) -> Result<bool> {
         let current = self.read_file(FileOwner::Root, wsl_user, "/etc/wsl.conf")?;
+        let current_str = current
+            .as_deref()
+            .map(|b| String::from_utf8_lossy(b).into_owned());
+        let expected = merge_wsl_conf(current_str.as_deref(), wsl_user);
         if current.as_deref() == Some(expected.as_bytes()) {
             return Ok(false);
+        }
+        if let (Some(old_bytes), Some(bdir)) = (current.as_deref(), backups_dir) {
+            write_backup_file(bdir, "debian/etc/wsl.conf", old_bytes)?;
         }
         self.write_file(
             FileOwner::Root,
@@ -155,7 +188,7 @@ impl<'a, R: CommandRunner> WslClient<'a, R> {
         Ok(output.stdout_str().lines().any(|l| l.trim() == "ADDED"))
     }
 
-    /// Reads raw file bytes from WSL via stdout. Returns `Ok(None)` if the file does not exist.
+    /// Reads raw file bytes from WSL via stdout. Returns `Ok(None)` if missing or broken symlink.
     pub fn read_file(
         &self,
         owner: FileOwner,
@@ -163,7 +196,7 @@ impl<'a, R: CommandRunner> WslClient<'a, R> {
         remote_path: &str,
     ) -> Result<Option<Vec<u8>>> {
         let exec_user = effective_user(owner, wsl_user);
-        let script = r#"if [ ! -e "$1" ] && [ ! -L "$1" ]; then exit 42; fi; cat "$1""#;
+        let script = r#"if [ ! -e "$1" ]; then exit 42; fi; cat "$1""#;
         let output =
             self.run_in_distro(exec_user, &["sh", "-c", script, "_", remote_path], None)?;
         if output.status_code == WSL_MISSING_FILE_EXIT {
@@ -192,46 +225,60 @@ impl<'a, R: CommandRunner> WslClient<'a, R> {
         output.ensure_success("wsl.exe write_file")
     }
 
-    /// Queries SHA-256 digests for many WSL files in batched `wsl.exe` invocations.
-    ///
-    /// Returns `None` for missing paths, `Some("SYMLINK")` for symlinks, or lowercase hex digests.
-    pub fn batch_sha256(
+    /// Queries file presence, type, octal permissions, and SHA-256 digests in batched calls.
+    pub fn batch_file_state(
         &self,
         owner: FileOwner,
         wsl_user: &str,
         remote_paths: &[&str],
-    ) -> Result<BTreeMap<String, Option<String>>> {
+    ) -> Result<BTreeMap<String, RemoteFileState>> {
         let mut out = BTreeMap::new();
         if remote_paths.is_empty() {
             return Ok(out);
         }
 
         let exec_user = effective_user(owner, wsl_user);
-        let script = r#"set -eu; for p in "$@"; do if [ -L "$p" ]; then printf 'SYMLINK\n'; elif [ -f "$p" ]; then h=$(sha256sum < "$p"); printf '%s\n' "${h%% *}"; else printf 'MISSING\n'; fi; done"#;
+        let script = r#"set -eu; for p in "$@"; do if [ -L "$p" ]; then printf 'SYMLINK\n'; elif [ -f "$p" ]; then m=$(stat -c '%a' -- "$p"); h=$(sha256sum < "$p"); printf 'FILE %s %s\n' "$m" "${h%% *}"; else printf 'MISSING\n'; fi; done"#;
 
         for chunk in remote_paths.chunks(128) {
             let mut args = Vec::with_capacity(4 + chunk.len());
             args.extend(["sh", "-c", script, "_"]);
             args.extend(chunk.iter().copied());
             let output = self.run_in_distro(exec_user, &args, None)?;
-            output.ensure_success("wsl.exe batch_sha256")?;
+            output.ensure_success("wsl.exe batch_file_state")?;
 
             let stdout = output.stdout_str();
             let lines: Vec<&str> = stdout.lines().map(str::trim).collect();
             if lines.len() != chunk.len() {
                 return Err(EnviumError::Platform(format!(
-                    "batch_sha256 expected {} line(s), got {}",
+                    "batch_file_state expected {} line(s), got {}",
                     chunk.len(),
                     lines.len()
                 )));
             }
 
             for (&path, line) in chunk.iter().zip(lines.iter()) {
-                let value = match *line {
-                    "MISSING" => None,
-                    other => Some(other.to_ascii_lowercase()),
+                let state = match *line {
+                    "MISSING" => RemoteFileState::Missing,
+                    "SYMLINK" => RemoteFileState::Symlink,
+                    other => {
+                        let rest = other.strip_prefix("FILE ").ok_or_else(|| {
+                            EnviumError::Platform(format!(
+                                "unexpected batch_file_state line `{other}`"
+                            ))
+                        })?;
+                        let (mode, hash) = rest.split_once(' ').ok_or_else(|| {
+                            EnviumError::Platform(format!(
+                                "unexpected batch_file_state line `{other}`"
+                            ))
+                        })?;
+                        RemoteFileState::Regular {
+                            sha256: hash.to_ascii_lowercase(),
+                            mode: normalize_octal_mode(mode),
+                        }
+                    }
                 };
-                out.insert(path.to_string(), value);
+                out.insert(path.to_string(), state);
             }
         }
 
@@ -292,5 +339,116 @@ fn effective_user(owner: FileOwner, wsl_user: &str) -> &str {
     match owner {
         FileOwner::Root => "root",
         FileOwner::User => wsl_user,
+    }
+}
+
+/// Ensures `[boot] systemd=true` and `[user] default=<wsl_user>` exist in `/etc/wsl.conf`
+/// without discarding other user-configured INI sections or comments.
+pub fn merge_wsl_conf(existing: Option<&str>, wsl_user: &str) -> String {
+    let raw = existing.unwrap_or("");
+    if raw.trim().is_empty() {
+        return format!(
+            "# Managed by Envium.\n\n[boot]\nsystemd=true\n\n[user]\ndefault={wsl_user}\n"
+        );
+    }
+
+    let mut lines_out: Vec<String> = Vec::new();
+    let mut current_section: Option<String> = None;
+    let mut boot_seen = false;
+    let mut boot_systemd_written = false;
+    let mut user_seen = false;
+    let mut user_default_written = false;
+
+    for raw_line in raw.lines() {
+        let trimmed = raw_line.trim();
+        if trimmed.starts_with('[') && trimmed.ends_with(']') && trimmed.len() >= 2 {
+            flush_section_key(
+                &mut lines_out,
+                current_section.as_deref(),
+                wsl_user,
+                &mut boot_systemd_written,
+                &mut user_default_written,
+            );
+            let sec = trimmed[1..trimmed.len() - 1].trim().to_ascii_lowercase();
+            if sec == "boot" {
+                boot_seen = true;
+            } else if sec == "user" {
+                user_seen = true;
+            }
+            current_section = Some(sec);
+            lines_out.push(raw_line.to_string());
+            continue;
+        }
+
+        if let Some(sec) = current_section.as_deref() {
+            if !trimmed.is_empty() && !trimmed.starts_with('#') && !trimmed.starts_with(';') {
+                if let Some((key, _)) = trimmed.split_once('=') {
+                    let key_name = key.trim();
+                    if sec == "boot" && key_name.eq_ignore_ascii_case("systemd") {
+                        lines_out.push("systemd=true".to_string());
+                        boot_systemd_written = true;
+                        continue;
+                    }
+                    if sec == "user" && key_name.eq_ignore_ascii_case("default") {
+                        lines_out.push(format!("default={wsl_user}"));
+                        user_default_written = true;
+                        continue;
+                    }
+                }
+            }
+        }
+
+        lines_out.push(raw_line.to_string());
+    }
+
+    flush_section_key(
+        &mut lines_out,
+        current_section.as_deref(),
+        wsl_user,
+        &mut boot_systemd_written,
+        &mut user_default_written,
+    );
+
+    if !boot_seen {
+        if lines_out.last().is_some_and(|l| !l.trim().is_empty()) {
+            lines_out.push(String::new());
+        }
+        lines_out.push("[boot]".to_string());
+        lines_out.push("systemd=true".to_string());
+    }
+    if !user_seen {
+        if lines_out.last().is_some_and(|l| !l.trim().is_empty()) {
+            lines_out.push(String::new());
+        }
+        lines_out.push("[user]".to_string());
+        lines_out.push(format!("default={wsl_user}"));
+    }
+
+    let mut out = lines_out.join("\n");
+    out.push('\n');
+    out
+}
+
+fn flush_section_key(
+    lines_out: &mut Vec<String>,
+    section: Option<&str>,
+    wsl_user: &str,
+    boot_systemd_written: &mut bool,
+    user_default_written: &mut bool,
+) {
+    let insert_pos = lines_out
+        .iter()
+        .rposition(|l| !l.trim().is_empty())
+        .map_or(lines_out.len(), |i| i + 1);
+    match section {
+        Some("boot") if !*boot_systemd_written => {
+            lines_out.insert(insert_pos, "systemd=true".to_string());
+            *boot_systemd_written = true;
+        }
+        Some("user") if !*user_default_written => {
+            lines_out.insert(insert_pos, format!("default={wsl_user}"));
+            *user_default_written = true;
+        }
+        _ => {}
     }
 }

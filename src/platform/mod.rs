@@ -1,5 +1,7 @@
 pub mod windows;
 
+pub use windows::append_windows_path_entry;
+
 use std::path::Path;
 use std::sync::Mutex;
 

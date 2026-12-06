@@ -157,6 +157,7 @@ fn init_handles_reboot_required_and_idempotent_resume() {
     runner_reboot.push_ok(b"AgileBits.1Password"); // winget 1Password installed
     runner_reboot.push_ok(b"256 SHA256:k key\n"); // ssh-add -l
     runner_reboot.push_ok(b"git@github.com:example/mk.envium.git\n"); // git remote get-url origin
+    runner_reboot.push_ok(b""); // git config --local core.sshCommand
     runner_reboot.push_ok(b"Debian\n"); // wsl --list --quiet
     runner_reboot.push_ok(b""); // wsl.is_ready
     runner_reboot.push_ok(b""); // ensure_user
@@ -187,6 +188,7 @@ fn init_handles_reboot_required_and_idempotent_resume() {
     runner_resume.push_ok(b"AgileBits.1Password"); // winget 1Password
     runner_resume.push_ok(b"256 SHA256:k key\n"); // ssh-add -l
     runner_resume.push_ok(b"git@github.com:example/mk.envium.git\n"); // git remote get-url origin
+    runner_resume.push_ok(b""); // git config --local core.sshCommand
     runner_resume.push_ok(b"Debian\n"); // wsl --list --quiet
     runner_resume.push_ok(b""); // wsl.is_ready
     runner_resume.push_ok(b""); // ensure_user
@@ -263,6 +265,7 @@ fn init_clones_with_non_interactive_ssh_and_detects_uninitialized_wsl() {
     runner.push_ok(b"Git.Git"); // winget Git.Git
     runner.push_ok(b"256 SHA256:k key\n"); // ssh-add -l
     runner.push_ok(b""); // git.exe clone
+    runner.push_ok(b""); // git.exe config --local core.sshCommand
 
     // Fails at UserManifest::load because mocked git clone didn't actually populate repo_dir,
     // which still lets us verify the exact git.exe clone command & GIT_SSH_COMMAND!
@@ -288,6 +291,16 @@ fn init_clones_with_non_interactive_ssh_and_detects_uninitialized_wsl() {
         .unwrap();
     assert!(ssh_cmd.contains("StrictHostKeyChecking=accept-new"));
     assert!(ssh_cmd.contains("BatchMode=yes"));
+    assert!(recorded.iter().any(|c| {
+        c.args.windows(4).any(|w| {
+            w == [
+                "config",
+                "--local",
+                "core.sshCommand",
+                "C:/Windows/System32/OpenSSH/ssh.exe",
+            ]
+        })
+    }));
 
     // Uninitialized WSL distro triggers WslRebootRequired before ensure_user.
     fs::create_dir_all(paths.repo_dir.join(".git")).unwrap();
@@ -296,6 +309,7 @@ fn init_clones_with_non_interactive_ssh_and_detects_uninitialized_wsl() {
     runner_uninit.push_ok(b"Git.Git");
     runner_uninit.push_ok(b"256 SHA256:k key\n");
     runner_uninit.push_ok(b"git@github.com:example/mk.envium.git\n"); // git remote get-url origin
+    runner_uninit.push_ok(b""); // git config --local core.sshCommand
     runner_uninit.push_status(1, b"", b""); // wsl --list --quiet -> missing
     runner_uninit.push_ok(b""); // wsl --install
     runner_uninit.push_status(1, b"", b""); // wsl.is_ready -> false
@@ -331,6 +345,7 @@ fn init_updates_mismatched_origin_remote_url_and_deploys_wslconfig_before_shutdo
     // Existing repo has HTTPS origin -> init updates it to SSH URL.
     runner.push_ok(b"https://github.com/example/mk.envium\n");
     runner.push_ok(b""); // git remote set-url origin
+    runner.push_ok(b""); // git config --local core.sshCommand
     runner.push_ok(b"Debian\n");
     runner.push_ok(b""); // is_ready
     runner.push_ok(b""); // ensure_user
@@ -377,6 +392,16 @@ fn init_updates_mismatched_origin_remote_url_and_deploys_wslconfig_before_shutdo
                 "set-url",
                 "origin",
                 "git@github.com:example/mk.envium.git",
+            ]
+        })
+    }));
+    assert!(recorded.iter().any(|c| {
+        c.args.windows(4).any(|w| {
+            w == [
+                "config",
+                "--local",
+                "core.sshCommand",
+                "C:/Windows/System32/OpenSSH/ssh.exe",
             ]
         })
     }));

@@ -21,6 +21,7 @@ use crate::wsl_ssh::{WindowsSshExeBridge, WslSshBridge};
 
 const WINDOWS_GIT_SSH_COMMAND: &str =
     "C:/Windows/System32/OpenSSH/ssh.exe -o StrictHostKeyChecking=accept-new -o BatchMode=yes";
+const WINDOWS_REPO_SSH_COMMAND: &str = "C:/Windows/System32/OpenSSH/ssh.exe";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct InitReport {
@@ -343,8 +344,9 @@ fn ensure_repo_cloned(
     repo_dir: &Path,
 ) -> Result<(bool, bool)> {
     let git_program = resolve_git_program();
+    let dir_str = repo_dir.to_string_lossy().into_owned();
     if repo_dir.join(".git").exists() {
-        let dir_str = repo_dir.to_string_lossy().into_owned();
+        let mut remote_updated = false;
         let current = runner.run(
             &CommandSpec::new(git_program).args(["-C", &dir_str, "remote", "get-url", "origin"]),
         )?;
@@ -354,9 +356,10 @@ fn ensure_repo_cloned(
                     .args(["-C", &dir_str, "remote", "set-url", "origin", repo_url]),
             )?;
             set_out.ensure_success("git.exe remote set-url")?;
-            return Ok((false, true));
+            remote_updated = true;
         }
-        return Ok((false, false));
+        configure_repo_ssh_command(runner, git_program, &dir_str)?;
+        return Ok((false, remote_updated));
     }
     if repo_dir.exists() {
         let mut entries = fs::read_dir(repo_dir)?;
@@ -367,14 +370,30 @@ fn ensure_repo_cloned(
             )));
         }
     }
-    let dest_str = repo_dir.to_string_lossy().into_owned();
     let output = runner.run(
         &CommandSpec::new(git_program)
             .env("GIT_SSH_COMMAND", WINDOWS_GIT_SSH_COMMAND)
-            .args(["clone", repo_url, &dest_str]),
+            .args(["clone", repo_url, &dir_str]),
     )?;
     output.ensure_success("git.exe clone")?;
+    configure_repo_ssh_command(runner, git_program, &dir_str)?;
     Ok((true, false))
+}
+
+fn configure_repo_ssh_command(
+    runner: &dyn CommandRunner,
+    git_program: &str,
+    repo_dir: &str,
+) -> Result<()> {
+    let output = runner.run(&CommandSpec::new(git_program).args([
+        "-C",
+        repo_dir,
+        "config",
+        "--local",
+        "core.sshCommand",
+        WINDOWS_REPO_SSH_COMMAND,
+    ]))?;
+    output.ensure_success("git.exe config core.sshCommand")
 }
 
 fn resolve_git_program() -> &'static str {

@@ -1,5 +1,7 @@
 use std::collections::HashSet;
 
+use serde::Serialize;
+
 use crate::error::Result;
 use crate::manifest::FileOwner;
 use crate::packages::PackagePlan;
@@ -9,7 +11,7 @@ use crate::wsl::WslClient;
 const DPKG_NONINTERACTIVE_OPTS: &str =
     r#"-o Dpkg::Options::="--force-confdef" -o Dpkg::Options::="--force-confold""#;
 
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
 pub struct DebianSyncReport {
     pub missing_packages: Vec<String>,
     pub missing_extrepos: Vec<String>,
@@ -28,6 +30,17 @@ pub fn sync<R: CommandRunner>(
     plan: &PackagePlan,
     check_only: bool,
 ) -> Result<DebianSyncReport> {
+    sync_with_progress(wsl, wsl_user, plan, check_only, &mut |_| {})
+}
+
+/// Same as [`sync`], emitting per-phase progress descriptions as work runs.
+pub fn sync_with_progress<R: CommandRunner>(
+    wsl: &WslClient<'_, R>,
+    wsl_user: &str,
+    plan: &PackagePlan,
+    check_only: bool,
+    on_progress: &mut dyn FnMut(&str),
+) -> Result<DebianSyncReport> {
     let mut all_desired: Vec<String> = Vec::new();
     for pkg in plan
         .debian_bootstrap_apt
@@ -39,6 +52,7 @@ pub fn sync<R: CommandRunner>(
         }
     }
 
+    on_progress("checking installed packages");
     let installed_set = query_installed_packages(wsl, wsl_user, &all_desired)?;
     let missing_bootstrap: Vec<String> = plan
         .debian_bootstrap_apt
@@ -52,9 +66,11 @@ pub fn sync<R: CommandRunner>(
         .cloned()
         .collect();
 
+    on_progress("checking extrepo sources");
     let missing_extrepos = find_missing_extrepos(wsl, wsl_user, &plan.debian_extrepos)?;
 
     if check_only {
+        on_progress("simulating apt upgrades");
         let upgradable_packages = simulate_apt_upgrades(wsl, wsl_user)?;
         return Ok(DebianSyncReport {
             missing_packages: missing_all,
@@ -68,6 +84,10 @@ pub fn sync<R: CommandRunner>(
 
     // 1. Install bootstrap packages (including `extrepo`) first.
     if !missing_bootstrap.is_empty() {
+        on_progress(&format!(
+            "installing {} bootstrap package(s)",
+            missing_bootstrap.len()
+        ));
         run_root_shell(
             wsl,
             wsl_user,
@@ -81,6 +101,7 @@ pub fn sync<R: CommandRunner>(
 
     // 2. Enable any missing extrepo sources (`docker-ce`, `github-cli`, `mise`, ...).
     for repo_name in &missing_extrepos {
+        on_progress(&format!("enabling extrepo {repo_name}"));
         run_root_shell(
             wsl,
             wsl_user,
@@ -92,6 +113,7 @@ pub fn sync<R: CommandRunner>(
     // Refresh already-enabled extrepo metadata and keys before `apt-get update` (warn-only on failure).
     for repo_name in &plan.debian_extrepos {
         if !missing_extrepos.contains(repo_name) {
+            on_progress(&format!("updating extrepo {repo_name}"));
             let cmd = format!("DEBIAN_FRONTEND=noninteractive extrepo update {repo_name}");
             let output = wsl.run_shell(FileOwner::Root, wsl_user, &cmd)?;
             if output.success() {
@@ -108,6 +130,7 @@ pub fn sync<R: CommandRunner>(
     }
 
     // 3. Refresh apt metadata across all enabled repositories.
+    on_progress("running apt-get update");
     run_root_shell(
         wsl,
         wsl_user,
@@ -122,6 +145,10 @@ pub fn sync<R: CommandRunner>(
         .cloned()
         .collect();
     if !missing_main.is_empty() {
+        on_progress(&format!(
+            "installing {} managed package(s)",
+            missing_main.len()
+        ));
         run_root_shell(
             wsl,
             wsl_user,
@@ -143,6 +170,7 @@ pub fn sync<R: CommandRunner>(
     }
 
     // 6. Upgrade installed apt packages cleanly without overwriting local config prompts.
+    on_progress("checking and upgrading apt packages");
     let upgradable_before = simulate_apt_upgrades(wsl, wsl_user)?;
     run_root_shell(
         wsl,

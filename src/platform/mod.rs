@@ -11,6 +11,7 @@ use crate::paths::WindowsDirs;
 /// Platform operations scoped to the Windows host.
 pub trait WindowsPlatform: Send + Sync {
     fn windows_dirs(&self) -> Result<WindowsDirs>;
+    fn user_path_contains(&self, dir: &Path) -> Result<bool>;
     fn ensure_user_path_contains(&self, dir: &Path) -> Result<bool>;
     fn ssh_agent_pipe_exists(&self) -> bool;
     fn configure_openssh_agent_service(&self, enabled: bool) -> Result<()>;
@@ -54,6 +55,12 @@ impl MockWindowsPlatform {
 impl WindowsPlatform for MockWindowsPlatform {
     fn windows_dirs(&self) -> Result<WindowsDirs> {
         Ok(self.dirs.clone())
+    }
+
+    fn user_path_contains(&self, dir: &Path) -> Result<bool> {
+        let candidate = dir.to_string_lossy();
+        let entries = self.path_entries.lock().unwrap();
+        Ok(append_windows_path_entry(&entries.join(";"), &candidate).is_none())
     }
 
     fn ensure_user_path_contains(&self, dir: &Path) -> Result<bool> {

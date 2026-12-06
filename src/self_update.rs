@@ -4,7 +4,7 @@ use std::path::Path;
 use std::time::Duration;
 
 use semver::Version;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use crate::error::{EnviumError, Result};
@@ -26,7 +26,8 @@ pub struct ReleaseMetadata {
     pub assets: Vec<ReleaseAsset>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(tag = "status", rename_all = "snake_case")]
 pub enum SelfUpdateStatus {
     UpToDate { current: String },
     UpdateAvailable { current: String, latest: String },

@@ -1,11 +1,14 @@
 use std::fs;
 use std::path::Path;
+use std::process::ExitCode;
 
-use dialoguer::{Input, Select};
+use dialoguer::{theme::ColorfulTheme, Input, Select};
+use serde::Serialize;
 
 use crate::cli::{ApplyArgs, InitArgs, UpdateArgs};
 use crate::commands::apply::{self, ApplyReport};
 use crate::commands::update::{self, UpdateReport};
+use crate::commands::{resolve_git_program, WINDOWS_REPO_SSH_COMMAND};
 use crate::config::{is_valid_linux_username, MachineConfig};
 use crate::error::{EnviumError, Result};
 use crate::files::{self, ApplyFilesReport, DestLocation};
@@ -16,14 +19,14 @@ use crate::platform::WindowsPlatform;
 use crate::runner::{CommandRunner, CommandSpec};
 use crate::self_update::{self, ReleaseFetcher};
 use crate::ssh_agent::{self, SshAgentProvider, SshAgentStatus};
+use crate::ui::Ui;
 use crate::wsl::{WslClient, DEFAULT_DISTRO};
 use crate::wsl_ssh::{WindowsSshExeBridge, WslSshBridge};
 
 const WINDOWS_GIT_SSH_COMMAND: &str =
     "C:/Windows/System32/OpenSSH/ssh.exe -o StrictHostKeyChecking=accept-new -o BatchMode=yes";
-const WINDOWS_REPO_SSH_COMMAND: &str = "C:/Windows/System32/OpenSSH/ssh.exe";
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct InitReport {
     pub path_added: bool,
     pub ssh_agent_status: SshAgentStatus,
@@ -45,9 +48,10 @@ pub fn run(
     platform: &dyn WindowsPlatform,
     runner: &dyn CommandRunner,
     fetcher: &dyn ReleaseFetcher,
-) -> Result<()> {
+    ui: &Ui,
+) -> Result<ExitCode> {
     let current_exe = std::env::current_exe().ok();
-    let report = run_with(
+    let report = run_with_ui(
         args,
         paths,
         win_dirs,
@@ -55,23 +59,34 @@ pub fn run(
         platform,
         runner,
         fetcher,
+        ui,
     )?;
+    if ui.json {
+        let out = serde_json::to_string_pretty(&report)
+            .map_err(|err| EnviumError::Platform(format!("JSON serialization failed: {err}")))?;
+        println!("{out}");
+        return Ok(ExitCode::SUCCESS);
+    }
+
     if report.user_created {
         println!(
             "Created WSL user `{}`. Set a password with `wsl -d Debian -u root passwd {}` if you need interactive sudo.",
             report.wsl_user, report.wsl_user
         );
     }
-    update::print_report(false, &report.update_report);
-    apply::print_report(false, &report.apply_report, true);
+    update::print_report(false, &report.update_report, ui);
+    apply::print_report(false, false, &report.apply_report, true, ui);
     println!(
-        "init complete (PATH added: {}, repo cloned: {}, repo remote updated: {}, docker group added: {})",
-        report.path_added,
-        report.repo_cloned,
-        report.repo_remote_updated,
-        report.docker_group_added
+        "{}",
+        ui.dim(&format!(
+            "init complete (PATH added: {}, repo cloned: {}, repo remote updated: {}, docker group added: {})",
+            report.path_added,
+            report.repo_cloned,
+            report.repo_remote_updated,
+            report.docker_group_added
+        ))
     );
-    Ok(())
+    Ok(ExitCode::SUCCESS)
 }
 
 /// Idempotently initializes `~/.envium`, Windows tooling, SSH agent, `repo/`, WSL Debian,
@@ -85,6 +100,30 @@ pub fn run_with<R: CommandRunner + ?Sized>(
     runner: &R,
     fetcher: &dyn ReleaseFetcher,
 ) -> Result<InitReport> {
+    let ui = Ui::plain();
+    run_with_ui(
+        args,
+        paths,
+        win_dirs,
+        current_exe,
+        platform,
+        runner,
+        fetcher,
+        &ui,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn run_with_ui<R: CommandRunner + ?Sized>(
+    args: &InitArgs,
+    paths: &EnviumPaths,
+    win_dirs: &WindowsDirs,
+    current_exe: Option<&Path>,
+    platform: &dyn WindowsPlatform,
+    runner: &R,
+    fetcher: &dyn ReleaseFetcher,
+    ui: &Ui,
+) -> Result<InitReport> {
     let existing_config = if paths.config_path.exists() {
         Some(MachineConfig::load(&paths.config_path)?)
     } else {
@@ -92,6 +131,15 @@ pub fn run_with<R: CommandRunner + ?Sized>(
     };
 
     let config = resolve_init_config(args, existing_config.as_ref(), paths)?;
+    if !ui.json && !args.non_interactive {
+        eprintln!(
+            "{} repo={}, wsl_user={}, ssh_agent={}",
+            ui.heading("Configuration:"),
+            config.repo_url,
+            config.wsl_user,
+            config.ssh_agent.display_name()
+        );
+    }
 
     paths.ensure_dirs()?;
     if let Some(running_exe) = current_exe {
@@ -101,22 +149,25 @@ pub fn run_with<R: CommandRunner + ?Sized>(
     let path_added = platform.ensure_user_path_contains(&paths.bin_dir)?;
     config.save(&paths.config_path)?;
 
-    eprintln!("==> Configuring Windows tooling and SSH agent...");
+    let step_win = ui.start_step("Configuring Windows tooling and SSH agent");
     winget::ensure_installed(&runner, BASE_WINDOWS_PACKAGE_ID)?;
     let ssh_agent_status = ssh_agent::configure_and_verify(config.ssh_agent, &runner, platform)?;
-    if matches!(ssh_agent_status, SshAgentStatus::NoKeysLoaded) {
+    step_win.finish_ok();
+    if matches!(ssh_agent_status, SshAgentStatus::NoKeysLoaded) && !ui.json {
         eprintln!(
-            "Warning: {} is reachable but no SSH keys are currently loaded.",
+            "{} {} is reachable but no SSH keys are currently loaded.",
+            ui.warn_tag(),
             config.ssh_agent.display_name()
         );
     }
 
-    eprintln!("==> Ensuring user.envium repository...");
+    let step_repo = ui.start_step("Ensuring user.envium repository");
     let (repo_cloned, repo_remote_updated) =
         ensure_repo_cloned(&runner, &config.repo_url, &paths.repo_dir)?;
     let manifest = UserManifest::load(&paths.manifest_path())?;
+    step_repo.finish_ok();
 
-    eprintln!("==> Configuring WSL Debian...");
+    let step_wsl = ui.start_step("Configuring WSL Debian");
     let wsl = WslClient::new(&runner, &config.distro);
     let mut wsl_installed_now = false;
     if !wsl.is_installed()? {
@@ -149,9 +200,18 @@ pub fn run_with<R: CommandRunner + ?Sized>(
             ));
         }
     }
+    step_wsl.finish_ok();
 
-    eprintln!("==> Installing and updating packages...");
-    let update_report = update::run_with(&UpdateArgs { check: false }, paths, runner, fetcher)?;
+    let update_report = update::run_with_ui(
+        &UpdateArgs {
+            check: false,
+            exit_code: false,
+        },
+        paths,
+        runner,
+        fetcher,
+        ui,
+    )?;
 
     let docker_group_added = wsl.ensure_docker_group(&config.wsl_user)?;
     if docker_group_added {
@@ -160,9 +220,13 @@ pub fn run_with<R: CommandRunner + ?Sized>(
 
     WindowsSshExeBridge.verify(&wsl, &config.wsl_user)?;
 
-    eprintln!("==> Deploying files and running hooks...");
-    let apply_report = apply::run_with_preapplied(
-        &ApplyArgs { check: false },
+    let apply_report = apply::run_with_preapplied_ui(
+        &ApplyArgs {
+            check: false,
+            pull: false,
+            stat: false,
+            exit_code: false,
+        },
         paths,
         win_dirs,
         runner,
@@ -171,6 +235,7 @@ pub fn run_with<R: CommandRunner + ?Sized>(
         } else {
             None
         },
+        ui,
     )?;
 
     Ok(InitReport {
@@ -223,10 +288,12 @@ fn resolve_init_config(
         return Ok(cfg);
     }
 
+    let theme = ColorfulTheme::default();
     let repo_url: String = match args.repo_url.clone() {
         Some(val) => val,
         None => {
-            let mut prompt = Input::<String>::new().with_prompt("user.envium Git repository URL");
+            let mut prompt =
+                Input::<String>::with_theme(&theme).with_prompt("user.envium Git repository URL");
             if let Some(def) = default_repo {
                 prompt = prompt.default(def);
             }
@@ -239,7 +306,7 @@ fn resolve_init_config(
     let wsl_user: String = match args.wsl_user.clone() {
         Some(val) => val,
         None => {
-            let mut prompt = Input::<String>::new().with_prompt("WSL Debian username");
+            let mut prompt = Input::<String>::with_theme(&theme).with_prompt("WSL Debian username");
             if let Some(def) = default_user.filter(|u| is_valid_linux_username(u)) {
                 prompt = prompt.default(def);
             }
@@ -262,7 +329,7 @@ fn resolve_init_config(
             let default_idx = default_agent
                 .and_then(|d| providers.iter().position(|p| *p == d))
                 .unwrap_or(0);
-            let idx = Select::new()
+            let idx = Select::with_theme(&theme)
                 .with_prompt("Windows SSH Agent provider")
                 .items(&labels)
                 .default(default_idx)
@@ -411,15 +478,4 @@ fn configure_repo_ssh_command(
         WINDOWS_REPO_SSH_COMMAND,
     ]))?;
     output.ensure_success("git.exe config core.sshCommand")
-}
-
-fn resolve_git_program() -> &'static str {
-    #[cfg(windows)]
-    {
-        const DEFAULT_WIN_GIT: &str = r"C:\Program Files\Git\cmd\git.exe";
-        if Path::new(DEFAULT_WIN_GIT).is_file() {
-            return DEFAULT_WIN_GIT;
-        }
-    }
-    "git.exe"
 }

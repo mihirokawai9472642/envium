@@ -11,5 +11,6 @@ pub mod platform;
 pub mod runner;
 pub mod self_update;
 pub mod ssh_agent;
+pub mod ui;
 pub mod wsl;
 pub mod wsl_ssh;

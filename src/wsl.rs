@@ -5,6 +5,7 @@ use crate::error::{EnviumError, Result};
 use crate::files::{normalize_octal_mode, write_backup_file};
 use crate::manifest::FileOwner;
 use crate::runner::{CommandOutput, CommandRunner, CommandSpec};
+use crate::wsl_ssh::WINDOWS_SSH_EXE_IN_WSL;
 
 pub const DEFAULT_DISTRO: &str = "Debian";
 const WSL_MISSING_FILE_EXIT: i32 = 42;
@@ -14,6 +15,14 @@ pub enum RemoteFileState {
     Missing,
     Symlink,
     Regular { sha256: String, mode: String },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WslEnvProbe {
+    pub user_exists: bool,
+    pub docker_group_member: bool,
+    pub ssh_bridge_executable: bool,
+    pub missing_tools: Vec<String>,
 }
 
 /// Boundary client for all `wsl.exe` invocations.
@@ -332,6 +341,56 @@ impl<'a, R: CommandRunner> WslClient<'a, R> {
     ) -> Result<CommandOutput> {
         let exec_user = effective_user(owner, wsl_user);
         self.run_in_distro(exec_user, &["bash", "-lc", command], None)
+    }
+
+    /// Runs a single read-only probe inside WSL for `envium doctor`.
+    pub fn probe_environment(&self, wsl_user: &str) -> Result<WslEnvProbe> {
+        let script = r#"set -eu; u="$1"; ssh_exe="$2"; if id -u "$u" >/dev/null 2>&1; then printf 'USER=1\n'; else printf 'USER=0\n'; fi; if id -nG "$u" 2>/dev/null | tr ' ' '\n' | grep -qx docker; then printf 'DOCKER=1\n'; else printf 'DOCKER=0\n'; fi; if [ -x "$ssh_exe" ]; then printf 'SSH=1\n'; else printf 'SSH=0\n'; fi; missing=""; for t in git docker gh mise; do if ! command -v "$t" >/dev/null 2>&1; then missing="$missing $t"; fi; done; printf 'MISSING=%s\n' "${missing# }""#;
+        let output = self.run_in_distro(
+            "root",
+            &["sh", "-c", script, "_", wsl_user, WINDOWS_SSH_EXE_IN_WSL],
+            None,
+        )?;
+        output.ensure_success("wsl.exe probe_environment")?;
+
+        let mut user_exists = None;
+        let mut docker_group_member = None;
+        let mut ssh_bridge_executable = None;
+        let mut missing_tools = None;
+
+        for line in output.stdout_str().lines() {
+            let trimmed = line.trim();
+            if let Some(val) = trimmed.strip_prefix("USER=") {
+                user_exists = Some(val == "1");
+            } else if let Some(val) = trimmed.strip_prefix("DOCKER=") {
+                docker_group_member = Some(val == "1");
+            } else if let Some(val) = trimmed.strip_prefix("SSH=") {
+                ssh_bridge_executable = Some(val == "1");
+            } else if let Some(val) = trimmed.strip_prefix("MISSING=") {
+                missing_tools = Some(
+                    val.split_whitespace()
+                        .map(ToOwned::to_owned)
+                        .collect::<Vec<_>>(),
+                );
+            }
+        }
+
+        match (
+            user_exists,
+            docker_group_member,
+            ssh_bridge_executable,
+            missing_tools,
+        ) {
+            (Some(u), Some(d), Some(s), Some(m)) => Ok(WslEnvProbe {
+                user_exists: u,
+                docker_group_member: d,
+                ssh_bridge_executable: s,
+                missing_tools: m,
+            }),
+            _ => Err(EnviumError::Platform(
+                "incomplete output from wsl.exe probe_environment".to_string(),
+            )),
+        }
     }
 }
 

@@ -51,8 +51,8 @@ mod imp {
 
     use windows_sys::Win32::Foundation::{ERROR_FILE_NOT_FOUND, ERROR_SUCCESS};
     use windows_sys::Win32::System::Registry::{
-        RegCloseKey, RegCreateKeyW, RegQueryValueExW, RegSetValueExW, HKEY, HKEY_CURRENT_USER,
-        REG_EXPAND_SZ,
+        RegCloseKey, RegCreateKeyW, RegOpenKeyExW, RegQueryValueExW, RegSetValueExW, HKEY,
+        HKEY_CURRENT_USER, KEY_READ, REG_EXPAND_SZ,
     };
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         SendMessageTimeoutW, HWND_BROADCAST, SMTO_ABORTIFHUNG, WM_SETTINGCHANGE,
@@ -76,6 +76,34 @@ mod imp {
             appdata,
             local_appdata,
         })
+    }
+
+    pub fn user_path_contains(dir: &Path) -> Result<bool> {
+        let target = dir.to_string_lossy();
+        let subkey = to_wide("Environment");
+        let value_name = to_wide("Path");
+        let mut hkey: HKEY = std::ptr::null_mut();
+
+        let status =
+            unsafe { RegOpenKeyExW(HKEY_CURRENT_USER, subkey.as_ptr(), 0, KEY_READ, &mut hkey) };
+        if status == ERROR_FILE_NOT_FOUND {
+            return Ok(false);
+        }
+        if status != ERROR_SUCCESS {
+            return Err(EnviumError::Platform(format!(
+                "RegOpenKeyExW(HKCU\\Environment) failed with code {status}"
+            )));
+        }
+
+        let result = (|| -> Result<bool> {
+            let current = read_reg_string(hkey, &value_name)?;
+            Ok(super::append_windows_path_entry(&current, &target).is_none())
+        })();
+
+        unsafe {
+            RegCloseKey(hkey);
+        }
+        result
     }
 
     pub fn ensure_user_path_contains(dir: &Path) -> Result<bool> {
@@ -277,6 +305,20 @@ impl WindowsPlatform for NativeWindowsPlatform {
         {
             Err(EnviumError::UnsupportedPlatform(
                 "windows_dirs requires Windows".to_string(),
+            ))
+        }
+    }
+
+    fn user_path_contains(&self, dir: &Path) -> Result<bool> {
+        #[cfg(windows)]
+        {
+            imp::user_path_contains(dir)
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = dir;
+            Err(EnviumError::UnsupportedPlatform(
+                "Windows user PATH checks require Windows".to_string(),
             ))
         }
     }

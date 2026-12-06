@@ -1,12 +1,15 @@
 use std::collections::HashSet;
 use std::path::Path;
 
+use serde::Serialize;
+
 use crate::error::{EnviumError, Result};
 use crate::manifest::{normalize_slashes, FileTarget, HookSpec, HookWhen};
 use crate::runner::{CommandRunner, CommandSpec};
+use crate::ui::Ui;
 use crate::wsl::WslClient;
 
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
 pub struct HooksReport {
     pub executed: Vec<String>,
     pub planned: Vec<String>,
@@ -33,7 +36,7 @@ pub fn should_run_hook(hook: &HookSpec, changed_sources: &HashSet<String>) -> bo
     }
 }
 
-/// Evaluates and runs matching `[[hooks]]` sequentially, failing fast on errors.
+/// Evaluates and runs matching `[[hooks]]` sequentially using plain output.
 pub fn run_hooks<R: CommandRunner>(
     hooks: &[HookSpec],
     changed_sources: &HashSet<String>,
@@ -42,6 +45,31 @@ pub fn run_hooks<R: CommandRunner>(
     wsl: &WslClient<'_, R>,
     wsl_user: &str,
     check_only: bool,
+) -> Result<HooksReport> {
+    let ui = Ui::plain();
+    run_hooks_with_ui(
+        hooks,
+        changed_sources,
+        repo_dir,
+        runner,
+        wsl,
+        wsl_user,
+        check_only,
+        &ui,
+    )
+}
+
+/// Evaluates and runs matching `[[hooks]]` sequentially with UI progress reporting.
+#[allow(clippy::too_many_arguments)]
+pub fn run_hooks_with_ui<R: CommandRunner>(
+    hooks: &[HookSpec],
+    changed_sources: &HashSet<String>,
+    repo_dir: &Path,
+    runner: &R,
+    wsl: &WslClient<'_, R>,
+    wsl_user: &str,
+    check_only: bool,
+    ui: &Ui,
 ) -> Result<HooksReport> {
     let mut report = HooksReport::default();
 
@@ -56,7 +84,7 @@ pub fn run_hooks<R: CommandRunner>(
             continue;
         }
 
-        eprintln!("==> Running hook: {}", hook.name);
+        let spinner = ui.start_step(&format!("Running hook: {}", hook.name));
         let output = match hook.target {
             FileTarget::Debian => wsl.run_shell(hook.user, wsl_user, &hook.command)?,
             FileTarget::Windows => runner.run(
@@ -89,6 +117,7 @@ pub fn run_hooks<R: CommandRunner>(
             });
         }
 
+        spinner.finish_ok();
         let stdout = output.stdout_str();
         if !stdout.trim().is_empty() {
             report.outputs.push((hook.name.clone(), stdout));

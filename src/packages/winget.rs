@@ -1,3 +1,5 @@
+use serde::Serialize;
+
 use crate::error::Result;
 use crate::packages::ManagedWindowsPackage;
 use crate::runner::{CommandRunner, CommandSpec};
@@ -7,7 +9,7 @@ const WINGET_NO_APPLICATIONS_FOUND: i32 = -1_978_335_212; // 0x8A150014
 const WINGET_UPDATE_NOT_APPLICABLE: i32 = -1_978_335_189; // 0x8A15002B
 const WINGET_PACKAGE_ALREADY_INSTALLED: i32 = -1_978_335_135; // 0x8A150061
 
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
 pub struct WingetSyncReport {
     pub installed: Vec<String>,
     pub upgraded: Vec<String>,
@@ -117,13 +119,27 @@ pub fn sync(
     packages: &[ManagedWindowsPackage],
     check_only: bool,
 ) -> Result<WingetSyncReport> {
-    let mut report = WingetSyncReport::default();
+    sync_with_progress(runner, packages, check_only, &mut |_| {})
+}
 
-    for pkg in packages {
+/// Same as [`sync`], emitting per-package progress descriptions as work runs.
+pub fn sync_with_progress(
+    runner: &dyn CommandRunner,
+    packages: &[ManagedWindowsPackage],
+    check_only: bool,
+    on_progress: &mut dyn FnMut(&str),
+) -> Result<WingetSyncReport> {
+    let mut report = WingetSyncReport::default();
+    let total = packages.len();
+
+    for (idx, pkg) in packages.iter().enumerate() {
+        let step = idx + 1;
+        on_progress(&format!("({step}/{total}) checking {}", pkg.id));
         if !is_installed(runner, &pkg.id)? {
             if check_only {
                 report.pending_install.push(pkg.id.clone());
             } else {
+                on_progress(&format!("({step}/{total}) installing {}", pkg.id));
                 let output = runner.run(&CommandSpec::new(WINGET_EXE).args([
                     "install",
                     "--id",
@@ -162,6 +178,7 @@ pub fn sync(
                 report.up_to_date.push(pkg.id.clone());
             }
         } else if has_available_upgrade(runner, &pkg.id)? {
+            on_progress(&format!("({step}/{total}) upgrading {}", pkg.id));
             let output = runner.run(&CommandSpec::new(WINGET_EXE).args([
                 "upgrade",
                 "--id",

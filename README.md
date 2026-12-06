@@ -18,8 +18,12 @@ An opinionated, single-binary Windows CLI (`envium.exe`) that provisions and enf
 ## Commands
 
 - `envium init`: Interactive setup (`~/.envium`, user `PATH`, `Git.Git`, SSH Agent setup & check, `user.envium` clone, WSL Debian setup with idempotent reboot resume, initial `update` -> `apply`).
-- `envium apply [--check]`: File-only deployment from `repo/` to Windows and WSL with SHA-256 diffing, unified backup in `backups/`, and `[[hooks]]` execution.
-- `envium update [--check]`: Package-only update (`envium.exe` self-update via GitHub Releases with SHA-256 verification + `winget` + Debian `apt`/`extrepo`). Does not `git pull` `repo/`.
+- `envium apply [--check [--stat] | --pull] [--exit-code]`: File-only deployment from `repo/` to Windows and WSL with SHA-256 diffing, unified backup in `backups/`, and `[[hooks]]` execution. Use `--pull` to verify a clean working tree and run `git pull --ff-only` before applying.
+- `envium update [--check] [--exit-code]`: Package-only update (`envium.exe` self-update via GitHub Releases with SHA-256 verification + `winget` + Debian `apt`/`extrepo`). Does not `git pull` `repo/`.
+- `envium doctor`: Offline, read-only diagnostics covering `~/.envium`, `PATH`, `repo/` (`origin`, `core.sshCommand`, clean status), Windows SSH agent, and WSL Debian (`systemd`, `docker` group, SSH bridge, core tools).
+- `envium completions <shell>`: Generates shell completions (`powershell`, `bash`, `zsh`, etc.).
+
+Global flags: `--color <auto|always|never>`, `-v`/`--verbose`, `--json`.
 
 ## `user.envium` Specification (`envium.toml`)
 

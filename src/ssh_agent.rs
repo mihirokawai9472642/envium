@@ -62,7 +62,8 @@ impl fmt::Display for SshAgentProvider {
 }
 
 /// Result of verifying the Windows SSH agent Named Pipe and loaded identities.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(tag = "status", rename_all = "snake_case")]
 pub enum SshAgentStatus {
     Ready { key_count: usize },
     NoKeysLoaded,

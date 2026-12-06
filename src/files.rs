@@ -4,6 +4,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use chrono::Local;
+use serde::Serialize;
 use sha2::{Digest, Sha256};
 use similar::TextDiff;
 
@@ -45,7 +46,7 @@ pub struct ResolvedSyncDir {
     pub backup_rel_prefix: String,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct FileDiff {
     pub src_rel: String,
     pub dest_display: String,
@@ -53,14 +54,15 @@ pub struct FileDiff {
     pub unified_diff: String,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
 pub enum FileChangeAction {
     Create,
     Update,
     Delete,
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
 pub struct ApplyFilesReport {
     pub unchanged: usize,
     pub created: Vec<String>,

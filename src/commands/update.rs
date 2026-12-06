@@ -6,7 +6,7 @@ use crate::packages::debian::{self, DebianSyncReport};
 use crate::packages::winget::{self, WingetSyncReport};
 use crate::packages::PackagePlan;
 use crate::paths::EnviumPaths;
-use crate::runner::{CommandOutput, CommandRunner, CommandSpec};
+use crate::runner::CommandRunner;
 use crate::self_update::{self, ReleaseFetcher, SelfUpdateStatus};
 use crate::wsl::WslClient;
 
@@ -42,12 +42,15 @@ pub fn run_with<R: CommandRunner + ?Sized>(
     let manifest = UserManifest::load(&paths.manifest_path())?;
     let plan = PackagePlan::from_manifest(&manifest);
 
+    eprintln!("[1/3] Checking Envium self-update...");
     let self_update =
         self_update::run_self_update(paths, env!("CARGO_PKG_VERSION"), fetcher, args.check)?;
 
-    let runner_ref = RunnerRef(runner);
-    let winget_report = winget::sync(&runner_ref, &plan.windows, args.check)?;
-    let wsl = WslClient::new(&runner_ref, &config.distro);
+    eprintln!("[2/3] Syncing Windows packages (winget)...");
+    let winget_report = winget::sync(&runner, &plan.windows, args.check)?;
+
+    eprintln!("[3/3] Syncing Debian packages (apt + extrepo)...");
+    let wsl = WslClient::new(&runner, &config.distro);
     let debian_report = debian::sync(&wsl, &config.wsl_user, &plan, args.check)?;
 
     Ok(UpdateReport {
@@ -55,14 +58,6 @@ pub fn run_with<R: CommandRunner + ?Sized>(
         winget: winget_report,
         debian: debian_report,
     })
-}
-
-struct RunnerRef<'a, R: ?Sized>(&'a R);
-
-impl<R: CommandRunner + ?Sized> CommandRunner for RunnerRef<'_, R> {
-    fn run(&self, spec: &CommandSpec) -> Result<CommandOutput> {
-        self.0.run(spec)
-    }
 }
 
 pub(crate) fn print_report(check_only: bool, report: &UpdateReport) {
@@ -80,6 +75,9 @@ pub(crate) fn print_report(check_only: bool, report: &UpdateReport) {
         SelfUpdateStatus::NoReleasePublished => {
             println!("{prefix}self-update: no published GitHub release found; continuing");
         }
+        SelfUpdateStatus::CheckFailed { reason } => {
+            println!("{prefix}self-update: skipped ({reason}); continuing");
+        }
     }
 
     if check_only {
@@ -91,7 +89,7 @@ pub(crate) fn print_report(check_only: bool, report: &UpdateReport) {
             report.winget.up_to_date.len(),
         );
         println!(
-            "{prefix}debian: {} missing packages, {} missing extrepos, {} upgradable packages",
+            "{prefix}debian: {} missing packages, {} missing extrepos, {} upgradable packages (based on local apt cache)",
             report.debian.missing_packages.len(),
             report.debian.missing_extrepos.len(),
             report.debian.upgradable_packages.len(),

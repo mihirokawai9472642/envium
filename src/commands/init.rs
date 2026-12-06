@@ -8,11 +8,12 @@ use crate::commands::apply::{self, ApplyReport};
 use crate::commands::update::{self, UpdateReport};
 use crate::config::{is_valid_linux_username, MachineConfig};
 use crate::error::{EnviumError, Result};
+use crate::files;
 use crate::manifest::UserManifest;
 use crate::packages::{winget, BASE_WINDOWS_PACKAGE_ID};
 use crate::paths::{EnviumPaths, WindowsDirs};
 use crate::platform::WindowsPlatform;
-use crate::runner::{CommandOutput, CommandRunner, CommandSpec};
+use crate::runner::{CommandRunner, CommandSpec};
 use crate::self_update::{self, ReleaseFetcher};
 use crate::ssh_agent::{self, SshAgentProvider, SshAgentStatus};
 use crate::wsl::{WslClient, DEFAULT_DISTRO};
@@ -26,6 +27,7 @@ pub struct InitReport {
     pub path_added: bool,
     pub ssh_agent_status: SshAgentStatus,
     pub repo_cloned: bool,
+    pub repo_remote_updated: bool,
     pub wsl_installed_now: bool,
     pub wsl_user: String,
     pub user_created: bool,
@@ -62,8 +64,11 @@ pub fn run(
     update::print_report(false, &report.update_report);
     apply::print_report(false, &report.apply_report);
     println!(
-        "init complete (PATH added: {}, repo cloned: {}, docker group added: {})",
-        report.path_added, report.repo_cloned, report.docker_group_added
+        "init complete (PATH added: {}, repo cloned: {}, repo remote updated: {}, docker group added: {})",
+        report.path_added,
+        report.repo_cloned,
+        report.repo_remote_updated,
+        report.docker_group_added
     );
     Ok(())
 }
@@ -95,10 +100,9 @@ pub fn run_with<R: CommandRunner + ?Sized>(
     let path_added = platform.ensure_user_path_contains(&paths.bin_dir)?;
     config.save(&paths.config_path)?;
 
-    let runner_ref = RunnerRef(runner);
-    winget::ensure_installed(&runner_ref, BASE_WINDOWS_PACKAGE_ID)?;
-    let ssh_agent_status =
-        ssh_agent::configure_and_verify(config.ssh_agent, &runner_ref, platform)?;
+    eprintln!("==> Configuring Windows tooling and SSH agent...");
+    winget::ensure_installed(&runner, BASE_WINDOWS_PACKAGE_ID)?;
+    let ssh_agent_status = ssh_agent::configure_and_verify(config.ssh_agent, &runner, platform)?;
     if matches!(ssh_agent_status, SshAgentStatus::NoKeysLoaded) {
         eprintln!(
             "Warning: {} is reachable but no SSH keys are currently loaded.",
@@ -106,10 +110,13 @@ pub fn run_with<R: CommandRunner + ?Sized>(
         );
     }
 
-    let repo_cloned = ensure_repo_cloned(&runner_ref, &config.repo_url, &paths.repo_dir)?;
-    UserManifest::load(&paths.manifest_path())?;
+    eprintln!("==> Ensuring user.envium repository...");
+    let (repo_cloned, repo_remote_updated) =
+        ensure_repo_cloned(&runner, &config.repo_url, &paths.repo_dir)?;
+    let manifest = UserManifest::load(&paths.manifest_path())?;
 
-    let wsl = WslClient::new(&runner_ref, &config.distro);
+    eprintln!("==> Configuring WSL Debian...");
+    let wsl = WslClient::new(&runner, &config.distro);
     let mut wsl_installed_now = false;
     if !wsl.is_installed()? {
         wsl.install_distro()?;
@@ -122,9 +129,12 @@ pub fn run_with<R: CommandRunner + ?Sized>(
         ));
     }
 
+    let entries = files::resolve_entries(&paths.repo_dir, &manifest, win_dirs, &config.wsl_user)?;
+    let wslconfig_changed = deploy_wslconfig_early(paths, &entries, &wsl, &config.wsl_user)?;
+
     let user_created = wsl.ensure_user(&config.wsl_user)?;
     let conf_changed = wsl.ensure_wsl_conf(&config.wsl_user)?;
-    if conf_changed || !wsl.is_systemd_running()? {
+    if conf_changed || wslconfig_changed || !wsl.is_systemd_running()? {
         wsl.shutdown()?;
         if !wsl.is_systemd_running()? {
             return Err(EnviumError::WslRebootRequired(
@@ -134,6 +144,7 @@ pub fn run_with<R: CommandRunner + ?Sized>(
         }
     }
 
+    eprintln!("==> Installing and updating packages...");
     let update_report = update::run_with(&UpdateArgs { check: false }, paths, runner, fetcher)?;
 
     let docker_group_added = wsl.ensure_docker_group(&config.wsl_user)?;
@@ -143,12 +154,14 @@ pub fn run_with<R: CommandRunner + ?Sized>(
 
     WindowsSshExeBridge.verify(&wsl, &config.wsl_user)?;
 
+    eprintln!("==> Deploying files and running hooks...");
     let apply_report = apply::run_with(&ApplyArgs { check: false }, paths, win_dirs, runner)?;
 
     Ok(InitReport {
         path_added,
         ssh_agent_status,
         repo_cloned,
+        repo_remote_updated,
         wsl_installed_now,
         wsl_user: config.wsl_user,
         user_created,
@@ -203,7 +216,7 @@ fn resolve_init_config(
             }
             prompt
                 .interact_text()
-                .map_err(|err| EnviumError::Platform(format!("interactive prompt failed: {err}")))?
+                .map_err(|err| EnviumError::Prompt(err.to_string()))?
         }
     };
 
@@ -216,7 +229,7 @@ fn resolve_init_config(
             }
             prompt
                 .interact_text()
-                .map_err(|err| EnviumError::Platform(format!("interactive prompt failed: {err}")))?
+                .map_err(|err| EnviumError::Prompt(err.to_string()))?
         }
     };
 
@@ -238,9 +251,7 @@ fn resolve_init_config(
                 .items(&labels)
                 .default(default_idx)
                 .interact()
-                .map_err(|err| {
-                    EnviumError::Platform(format!("interactive prompt failed: {err}"))
-                })?;
+                .map_err(|err| EnviumError::Prompt(err.to_string()))?;
             providers[idx]
         }
     };
@@ -303,9 +314,49 @@ fn same_path(a: &Path, b: &Path) -> bool {
     false
 }
 
-fn ensure_repo_cloned(runner: &dyn CommandRunner, repo_url: &str, repo_dir: &Path) -> Result<bool> {
-    if repo_dir.join(".git").exists() {
+fn deploy_wslconfig_early<R: CommandRunner>(
+    paths: &EnviumPaths,
+    entries: &[files::ResolvedFileEntry],
+    wsl: &WslClient<'_, R>,
+    wsl_user: &str,
+) -> Result<bool> {
+    let Some(entry) = entries
+        .iter()
+        .find(|e| e.src_rel == "windows/home/.wslconfig")
+    else {
         return Ok(false);
+    };
+    let report = files::apply_files(
+        paths,
+        std::slice::from_ref(entry),
+        &[],
+        wsl,
+        wsl_user,
+        false,
+    )?;
+    Ok(!report.created.is_empty() || !report.updated.is_empty())
+}
+
+fn ensure_repo_cloned(
+    runner: &dyn CommandRunner,
+    repo_url: &str,
+    repo_dir: &Path,
+) -> Result<(bool, bool)> {
+    let git_program = resolve_git_program();
+    if repo_dir.join(".git").exists() {
+        let dir_str = repo_dir.to_string_lossy().into_owned();
+        let current = runner.run(
+            &CommandSpec::new(git_program).args(["-C", &dir_str, "remote", "get-url", "origin"]),
+        )?;
+        if current.success() && current.stdout_str().trim() != repo_url.trim() {
+            let set_out = runner.run(
+                &CommandSpec::new(git_program)
+                    .args(["-C", &dir_str, "remote", "set-url", "origin", repo_url]),
+            )?;
+            set_out.ensure_success("git.exe remote set-url")?;
+            return Ok((false, true));
+        }
+        return Ok((false, false));
     }
     if repo_dir.exists() {
         let mut entries = fs::read_dir(repo_dir)?;
@@ -316,7 +367,6 @@ fn ensure_repo_cloned(runner: &dyn CommandRunner, repo_url: &str, repo_dir: &Pat
             )));
         }
     }
-    let git_program = resolve_git_program();
     let dest_str = repo_dir.to_string_lossy().into_owned();
     let output = runner.run(
         &CommandSpec::new(git_program)
@@ -324,7 +374,7 @@ fn ensure_repo_cloned(runner: &dyn CommandRunner, repo_url: &str, repo_dir: &Pat
             .args(["clone", repo_url, &dest_str]),
     )?;
     output.ensure_success("git.exe clone")?;
-    Ok(true)
+    Ok((true, false))
 }
 
 fn resolve_git_program() -> &'static str {
@@ -336,12 +386,4 @@ fn resolve_git_program() -> &'static str {
         }
     }
     "git.exe"
-}
-
-struct RunnerRef<'a, R: ?Sized>(&'a R);
-
-impl<R: CommandRunner + ?Sized> CommandRunner for RunnerRef<'_, R> {
-    fn run(&self, spec: &CommandSpec) -> Result<CommandOutput> {
-        self.0.run(spec)
-    }
 }

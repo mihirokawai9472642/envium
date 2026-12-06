@@ -178,6 +178,7 @@ fn wsl_boundary_separates_root_and_user_and_sets_utf8() {
         assert!(!spec.args[7].contains('\n'));
     }
     assert!(recorded[0].args[7].contains("mode=\"${2:-644}\""));
+    assert!(recorded[0].args[7].contains("trap 'rm -f \"${tmp-}\"' EXIT"));
     assert_eq!(recorded[0].args[3], "root");
     assert_eq!(recorded[0].stdin.as_deref(), Some(b"abc\n".as_slice()));
     assert_eq!(recorded[1].args[3], "mk");
@@ -286,4 +287,60 @@ fn debian_extrepo_check_ignores_bare_legacy_sources_names() {
     let extrepo_check_cmd = recorded[1].args.last().unwrap();
     assert!(extrepo_check_cmd.contains("extrepo_docker-ce.sources"));
     assert!(!extrepo_check_cmd.contains("/etc/apt/sources.list.d/docker-ce.sources"));
+}
+
+#[test]
+fn debian_sync_updates_existing_extrepos_and_preserves_conffiles() {
+    let manifest = UserManifest::parse_str("", Path::new("envium.toml")).unwrap();
+    let plan = PackagePlan::from_manifest(&manifest);
+
+    let runner = MockRunner::new();
+    runner.push_ok(b""); // dpkg-query
+    runner.push_ok(b""); // no missing extrepos -> update all 3 existing extrepos
+    runner.push_ok(b""); // extrepo update docker-ce
+    runner.push_ok(b""); // extrepo update github-cli
+    runner.push_ok(b""); // extrepo update mise
+    runner.push_ok(b""); // apt-get update
+    runner.push_ok(b""); // apt-get install
+    runner.push_ok(b""); // apt-mark manual
+    runner.push_ok(b""); // simulate upgrade
+    runner.push_ok(b""); // apt-get upgrade -y with force-conf*
+
+    let wsl = WslClient::new(&runner, DEFAULT_DISTRO);
+    let report = debian::sync(&wsl, "mk", &plan, false).unwrap();
+    assert_eq!(
+        report.updated_extrepos,
+        vec!["docker-ce", "github-cli", "mise"]
+    );
+    let cmds: Vec<&str> = runner
+        .recorded()
+        .iter()
+        .map(|c| c.args.last().unwrap().as_str())
+        .collect::<Vec<_>>()
+        .into_iter()
+        .map(|s| Box::leak(s.to_string().into_boxed_str()) as &str)
+        .collect();
+    assert!(cmds.iter().any(|c| c.contains("extrepo update docker-ce")));
+    assert!(cmds
+        .iter()
+        .any(|c| c.contains("--force-confdef") && c.contains("--force-confold")));
+}
+
+#[test]
+fn wsl_batch_sha256_parses_hashes_symlinks_and_missing() {
+    let runner = MockRunner::new();
+    let hash_a = "a".repeat(64);
+    runner.push_ok(format!("{hash_a}\nSYMLINK\nMISSING\n").as_bytes());
+    let wsl = WslClient::new(&runner, DEFAULT_DISTRO);
+    let map = wsl
+        .batch_sha256(
+            FileOwner::User,
+            "mk",
+            &["/home/mk/.bashrc", "/home/mk/.link", "/home/mk/.missing"],
+        )
+        .unwrap();
+    assert_eq!(map["/home/mk/.bashrc"], Some(hash_a));
+    assert_eq!(map["/home/mk/.link"], Some("symlink".to_string()));
+    assert_eq!(map["/home/mk/.missing"], None);
+    assert_eq!(runner.recorded().len(), 1);
 }

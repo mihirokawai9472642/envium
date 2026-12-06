@@ -9,7 +9,7 @@ An opinionated, single-binary Windows CLI (`envium.exe`) that provisions and enf
   - `bin/envium.exe` (registered on user `PATH`)
   - `config.toml` (minimal machine-local configuration written by `init`)
   - `repo/` (cloned `user.envium` repository)
-  - `backups/` (pre-overwrite backups for both Windows and WSL files)
+  - `backups/` (pre-overwrite/delete backups for Windows and WSL files; latest 10 generations kept)
 - **Opinionated standard stack**:
   - **WSL**: `Debian` with `systemd=true`, default user, and `docker` group membership.
   - **Windows SSH Agent**: Named Pipe (`\\.\pipe\openssh-ssh-agent`) backed by OpenSSH, 1Password, Bitwarden, or Keeper; WSL delegates via Windows `ssh.exe` (isolated behind `WslSshBridge`).
@@ -44,6 +44,9 @@ src = "debian/home/.local/bin/example"
 target = "debian"
 dest = "~/.local/bin/example"
 mode = "755"
+
+[[sync_dirs]]
+src = "debian/home/.gemini/config/plugins/env-core"
 
 [[hooks]]
 name = "validate-bashrc"

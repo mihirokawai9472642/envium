@@ -85,7 +85,7 @@ fn apply_and_update_commands_respect_boundaries_and_check_mode() {
 
     // apply --check
     let check_runner = MockRunner::new();
-    check_runner.push_status(42, b"", b""); // wsl read_file missing
+    check_runner.push_ok(b"MISSING\n"); // batch_sha256 missing
     let check_report =
         apply::run_with(&ApplyArgs { check: true }, &paths, &win_dirs, &check_runner).unwrap();
     assert_eq!(check_report.files.created.len(), 2);
@@ -94,7 +94,7 @@ fn apply_and_update_commands_respect_boundaries_and_check_mode() {
 
     // apply
     let apply_runner = MockRunner::new();
-    apply_runner.push_status(42, b"", b""); // wsl read_file missing
+    apply_runner.push_ok(b"MISSING\n"); // batch_sha256 missing
     apply_runner.push_ok(b""); // wsl write_file
     apply_runner.push_ok(b""); // wsl hook bash -n
     let apply_report = apply::run_with(
@@ -156,6 +156,7 @@ fn init_handles_reboot_required_and_idempotent_resume() {
     runner_reboot.push_ok(b"Git.Git"); // winget Git.Git installed
     runner_reboot.push_ok(b"AgileBits.1Password"); // winget 1Password installed
     runner_reboot.push_ok(b"256 SHA256:k key\n"); // ssh-add -l
+    runner_reboot.push_ok(b"git@github.com:example/mk.envium.git\n"); // git remote get-url origin
     runner_reboot.push_ok(b"Debian\n"); // wsl --list --quiet
     runner_reboot.push_ok(b""); // wsl.is_ready
     runner_reboot.push_ok(b""); // ensure_user
@@ -177,12 +178,15 @@ fn init_handles_reboot_required_and_idempotent_resume() {
     assert!(matches!(err, EnviumError::WslRebootRequired(_)));
     assert!(paths.exe_path.is_file());
     assert!(paths.config_path.is_file());
+    // Early .wslconfig deploy ran before wsl --shutdown.
+    assert!(win_dirs.user_profile.join(".wslconfig").is_file());
 
     // Second run (after reboot): resumes idempotently and finishes update + apply.
     let runner_resume = MockRunner::new();
     runner_resume.push_ok(b"Git.Git"); // winget Git.Git
     runner_resume.push_ok(b"AgileBits.1Password"); // winget 1Password
     runner_resume.push_ok(b"256 SHA256:k key\n"); // ssh-add -l
+    runner_resume.push_ok(b"git@github.com:example/mk.envium.git\n"); // git remote get-url origin
     runner_resume.push_ok(b"Debian\n"); // wsl --list --quiet
     runner_resume.push_ok(b""); // wsl.is_ready
     runner_resume.push_ok(b""); // ensure_user
@@ -194,9 +198,12 @@ fn init_handles_reboot_required_and_idempotent_resume() {
     runner_resume.push_ok(b"AgileBits.1Password");
     runner_resume.push_ok(b"ZedIndustries.Zed");
     runner_resume.push_ok(b"Google.Chrome");
-    // update: debian sync (all installed, no missing extrepos, apt-get update, apt-mark manual, simulate upgrade, upgrade -y)
+    // update: debian sync (all installed, no missing extrepos, 3x extrepo update, apt-get update, apt-mark manual, simulate upgrade, upgrade -y)
     runner_resume.push_ok(b"ca-certificates:installed\ncurl:installed\ngit:installed\nextrepo:installed\ndocker-ce:installed\ndocker-ce-cli:installed\ncontainerd.io:installed\ndocker-buildx-plugin:installed\ndocker-compose-plugin:installed\ngh:installed\nmise:installed\n");
     runner_resume.push_ok(b""); // no missing extrepos
+    runner_resume.push_ok(b""); // extrepo update docker-ce
+    runner_resume.push_ok(b""); // extrepo update github-cli
+    runner_resume.push_ok(b""); // extrepo update mise
     runner_resume.push_ok(b""); // apt-get update
     runner_resume.push_ok(b""); // apt-mark manual
     runner_resume.push_ok(b""); // simulate upgrade
@@ -206,8 +213,8 @@ fn init_handles_reboot_required_and_idempotent_resume() {
     runner_resume.push_ok(b""); // wsl --terminate Debian
                                 // WindowsSshExeBridge verify
     runner_resume.push_ok(b"");
-    // apply: wsl read_file missing, write_file, hook
-    runner_resume.push_status(42, b"", b"");
+    // apply: batch_sha256 missing, write_file, hook
+    runner_resume.push_ok(b"MISSING\n");
     runner_resume.push_ok(b"");
     runner_resume.push_ok(b"");
 
@@ -288,6 +295,7 @@ fn init_clones_with_non_interactive_ssh_and_detects_uninitialized_wsl() {
     let runner_uninit = MockRunner::new();
     runner_uninit.push_ok(b"Git.Git");
     runner_uninit.push_ok(b"256 SHA256:k key\n");
+    runner_uninit.push_ok(b"git@github.com:example/mk.envium.git\n"); // git remote get-url origin
     runner_uninit.push_status(1, b"", b""); // wsl --list --quiet -> missing
     runner_uninit.push_ok(b""); // wsl --install
     runner_uninit.push_status(1, b"", b""); // wsl.is_ready -> false
@@ -302,4 +310,137 @@ fn init_clones_with_non_interactive_ssh_and_detects_uninitialized_wsl() {
     )
     .unwrap_err();
     assert!(matches!(err, EnviumError::WslRebootRequired(_)));
+}
+
+#[test]
+fn init_updates_mismatched_origin_remote_url_and_deploys_wslconfig_before_shutdown() {
+    let tmp = TempDir::new().unwrap();
+    let (paths, win_dirs) = setup_env_with_repo(&tmp);
+    let platform = MockWindowsPlatform::new(win_dirs.clone());
+    let args = InitArgs {
+        non_interactive: true,
+        repo_url: Some("git@github.com:example/mk.envium.git".into()),
+        wsl_user: Some("mk".into()),
+        ssh_agent: Some(SshAgentProvider::OnePassword),
+    };
+
+    let runner = MockRunner::new();
+    runner.push_ok(b"Git.Git");
+    runner.push_ok(b"AgileBits.1Password");
+    runner.push_ok(b"256 SHA256:k key\n");
+    // Existing repo has HTTPS origin -> init updates it to SSH URL.
+    runner.push_ok(b"https://github.com/example/mk.envium\n");
+    runner.push_ok(b""); // git remote set-url origin
+    runner.push_ok(b"Debian\n");
+    runner.push_ok(b""); // is_ready
+    runner.push_ok(b""); // ensure_user
+    runner.push_ok(b"# Managed by Envium.\n\n[boot]\nsystemd=true\n\n[user]\ndefault=mk\n"); // /etc/wsl.conf already matches
+    runner.push_ok(b""); // wsl --shutdown triggered by .wslconfig change!
+    runner.push_ok(b""); // is_systemd_running -> true
+    runner.push_ok(b"Git.Git");
+    runner.push_status(1, b"", b"");
+    runner.push_ok(b"AgileBits.1Password");
+    runner.push_ok(b"ZedIndustries.Zed");
+    runner.push_ok(b"Google.Chrome");
+    runner.push_ok(b"ca-certificates:installed\ncurl:installed\ngit:installed\nextrepo:installed\ndocker-ce:installed\ndocker-ce-cli:installed\ncontainerd.io:installed\ndocker-buildx-plugin:installed\ndocker-compose-plugin:installed\ngh:installed\nmise:installed\n");
+    runner.push_ok(b"");
+    runner.push_ok(b""); // extrepo update x3
+    runner.push_ok(b"");
+    runner.push_ok(b"");
+    runner.push_ok(b""); // apt update
+    runner.push_ok(b""); // apt-mark manual
+    runner.push_ok(b""); // simulate
+    runner.push_ok(b""); // upgrade
+    runner.push_ok(b""); // docker group (no change)
+    runner.push_ok(b""); // ssh bridge verify
+    runner.push_ok(b"MISSING\n"); // apply batch_sha256
+    runner.push_ok(b""); // write .bashrc
+    runner.push_ok(b""); // hook
+
+    let report = init::run_with(
+        &args,
+        &paths,
+        &win_dirs,
+        None,
+        &platform,
+        &runner,
+        &NoReleaseFetcher,
+    )
+    .unwrap();
+    assert!(report.repo_remote_updated);
+    assert!(!report.repo_cloned);
+    let recorded = runner.recorded();
+    assert!(recorded.iter().any(|c| {
+        c.args.windows(4).any(|w| {
+            w == [
+                "remote",
+                "set-url",
+                "origin",
+                "git@github.com:example/mk.envium.git",
+            ]
+        })
+    }));
+    assert!(recorded
+        .iter()
+        .any(|c| c.program == "wsl.exe" && c.args.iter().any(|a| a == "--shutdown")));
+}
+
+#[test]
+fn machine_config_load_save_and_validation() {
+    let tmp = TempDir::new().unwrap();
+    let cfg_path = tmp.path().join("config.toml");
+
+    let missing = MachineConfig::load(&cfg_path).unwrap_err();
+    assert!(matches!(missing, EnviumError::ConfigNotFound(_)));
+
+    let valid = MachineConfig {
+        repo_url: "git@github.com:mk/mk.envium.git".into(),
+        wsl_user: "mk".into(),
+        distro: "Debian".into(),
+        ssh_agent: SshAgentProvider::OnePassword,
+    };
+    valid.save(&cfg_path).unwrap();
+    assert_eq!(MachineConfig::load(&cfg_path).unwrap(), valid);
+
+    let bad_user = MachineConfig {
+        wsl_user: "BadUser".into(),
+        ..valid.clone()
+    };
+    assert!(bad_user.validate(&cfg_path).is_err());
+
+    let bad_distro = MachineConfig {
+        distro: "Ubuntu".into(),
+        ..valid.clone()
+    };
+    assert!(bad_distro.validate(&cfg_path).is_err());
+
+    let empty_url = MachineConfig {
+        repo_url: "   ".into(),
+        ..valid
+    };
+    assert!(empty_url.validate(&cfg_path).is_err());
+}
+
+#[cfg(unix)]
+#[test]
+fn system_command_runner_pipes_large_stdin_and_handles_broken_pipe() {
+    use envium::runner::{CommandRunner, CommandSpec, SystemCommandRunner};
+
+    let runner = SystemCommandRunner;
+    let payload = vec![b'x'; 128 * 1024];
+    let wc_out = runner
+        .run(
+            &CommandSpec::new("sh")
+                .args(["-c", "wc -c"])
+                .stdin_bytes(payload),
+        )
+        .unwrap();
+    assert!(wc_out.success());
+    assert_eq!(wc_out.stdout_str().trim(), (128 * 1024).to_string());
+
+    // Writing >64 KiB to a process that exits immediately without reading stdin must not error with BrokenPipe.
+    let bp_out = runner
+        .run(&CommandSpec::new("true").stdin_bytes(vec![b'y'; 128 * 1024]))
+        .unwrap();
+    assert!(bp_out.success());
 }

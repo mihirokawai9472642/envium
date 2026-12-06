@@ -8,12 +8,14 @@ use similar::TextDiff;
 
 use crate::error::{EnviumError, Result};
 use crate::manifest::{
-    normalize_slashes, validate_safe_rel_path, ExplicitFileMapping, FileOwner, FileTarget,
-    LineEnding, UserManifest,
+    contains_parent_dir, normalize_slashes, validate_safe_rel_path, ExplicitFileMapping, FileOwner,
+    FileTarget, LineEnding, SyncDirSpec, UserManifest,
 };
 use crate::paths::{EnviumPaths, WindowsDirs};
 use crate::runner::CommandRunner;
 use crate::wsl::WslClient;
+
+pub const MAX_BACKUP_GENERATIONS: usize = 10;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DestLocation {
@@ -34,6 +36,15 @@ pub struct ResolvedFileEntry {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResolvedSyncDir {
+    pub src_rel: String,
+    pub target: FileTarget,
+    pub dest: DestLocation,
+    pub owner: FileOwner,
+    pub backup_rel_prefix: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FileDiff {
     pub src_rel: String,
     pub dest_display: String,
@@ -45,6 +56,7 @@ pub struct FileDiff {
 pub enum FileChangeAction {
     Create,
     Update,
+    Delete,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -52,6 +64,7 @@ pub struct ApplyFilesReport {
     pub unchanged: usize,
     pub created: Vec<String>,
     pub updated: Vec<String>,
+    pub deleted: Vec<String>,
     pub backups: Vec<PathBuf>,
     pub diffs: Vec<FileDiff>,
     pub changed_sources: HashSet<String>,
@@ -99,6 +112,157 @@ pub fn resolve_entries(
     }
 
     Ok(entries)
+}
+
+/// Resolves declared `[[sync_dirs]]` roots whose extraneous destination files should be pruned.
+pub fn resolve_sync_dirs(
+    repo_dir: &Path,
+    manifest: &UserManifest,
+    win_dirs: &WindowsDirs,
+    wsl_user: &str,
+) -> Result<Vec<ResolvedSyncDir>> {
+    let mut resolved = Vec::with_capacity(manifest.sync_dirs.len());
+    for spec in &manifest.sync_dirs {
+        resolved.push(resolve_sync_dir_entry(repo_dir, spec, win_dirs, wsl_user)?);
+    }
+    Ok(resolved)
+}
+
+fn resolve_sync_dir_entry(
+    repo_dir: &Path,
+    spec: &SyncDirSpec,
+    win_dirs: &WindowsDirs,
+    wsl_user: &str,
+) -> Result<ResolvedSyncDir> {
+    let norm_src = normalize_slashes(spec.src.trim())
+        .trim_end_matches('/')
+        .to_string();
+    validate_safe_rel_path(&norm_src)?;
+    let abs_src = repo_dir.join(&norm_src);
+    if !abs_src.is_dir() {
+        return Err(EnviumError::ManifestNotFound(abs_src));
+    }
+
+    if let (Some(target), Some(raw_dest)) = (spec.target, spec.dest.as_deref()) {
+        if raw_dest.trim().is_empty() || contains_parent_dir(raw_dest) {
+            return Err(EnviumError::UnsafePath(raw_dest.to_string()));
+        }
+        let (dest, default_owner) = match target {
+            FileTarget::Debian => {
+                let expanded = expand_debian_dest(raw_dest, wsl_user)?;
+                let trimmed = expanded.trim_end_matches('/').to_string();
+                let user_home = format!("/home/{wsl_user}");
+                if trimmed.is_empty()
+                    || trimmed == "/"
+                    || trimmed == "/etc"
+                    || trimmed == "/home"
+                    || trimmed == user_home
+                {
+                    return Err(EnviumError::UnsafePath(format!(
+                        "refusing bare root path for Debian [[sync_dirs]] dest: {raw_dest}"
+                    )));
+                }
+                let default_owner = if trimmed.starts_with("/etc/") {
+                    FileOwner::Root
+                } else {
+                    FileOwner::User
+                };
+                (DestLocation::Debian(trimmed), default_owner)
+            }
+            FileTarget::Windows => {
+                let expanded = expand_windows_dest(raw_dest, win_dirs)?;
+                if is_disallowed_windows_sync_root(&expanded, win_dirs) {
+                    return Err(EnviumError::UnsafePath(format!(
+                        "refusing bare root directory for Windows [[sync_dirs]] dest: {raw_dest}"
+                    )));
+                }
+                (DestLocation::Windows(expanded), FileOwner::User)
+            }
+        };
+        return Ok(ResolvedSyncDir {
+            src_rel: norm_src.clone(),
+            target,
+            dest,
+            owner: spec.owner.unwrap_or(default_owner),
+            backup_rel_prefix: norm_src,
+        });
+    }
+
+    if let Some(rel) = norm_src
+        .strip_prefix("debian/home/")
+        .filter(|r| !r.is_empty())
+    {
+        return Ok(ResolvedSyncDir {
+            src_rel: norm_src.clone(),
+            target: FileTarget::Debian,
+            dest: DestLocation::Debian(format!("/home/{wsl_user}/{rel}")),
+            owner: spec.owner.unwrap_or(FileOwner::User),
+            backup_rel_prefix: format!("debian/home/{rel}"),
+        });
+    }
+    if let Some(rel) = norm_src
+        .strip_prefix("debian/etc/")
+        .filter(|r| !r.is_empty())
+    {
+        return Ok(ResolvedSyncDir {
+            src_rel: norm_src.clone(),
+            target: FileTarget::Debian,
+            dest: DestLocation::Debian(format!("/etc/{rel}")),
+            owner: spec.owner.unwrap_or(FileOwner::Root),
+            backup_rel_prefix: format!("debian/etc/{rel}"),
+        });
+    }
+    if let Some(rel) = norm_src
+        .strip_prefix("windows/home/")
+        .filter(|r| !r.is_empty())
+    {
+        return Ok(ResolvedSyncDir {
+            src_rel: norm_src.clone(),
+            target: FileTarget::Windows,
+            dest: DestLocation::Windows(join_rel_path(&win_dirs.user_profile, rel)),
+            owner: FileOwner::User,
+            backup_rel_prefix: format!("windows/home/{rel}"),
+        });
+    }
+    if let Some(rel) = norm_src
+        .strip_prefix("windows/appdata/")
+        .filter(|r| !r.is_empty())
+    {
+        return Ok(ResolvedSyncDir {
+            src_rel: norm_src.clone(),
+            target: FileTarget::Windows,
+            dest: DestLocation::Windows(join_rel_path(&win_dirs.appdata, rel)),
+            owner: FileOwner::User,
+            backup_rel_prefix: format!("windows/appdata/{rel}"),
+        });
+    }
+    if let Some(rel) = norm_src
+        .strip_prefix("windows/localappdata/")
+        .filter(|r| !r.is_empty())
+    {
+        return Ok(ResolvedSyncDir {
+            src_rel: norm_src.clone(),
+            target: FileTarget::Windows,
+            dest: DestLocation::Windows(join_rel_path(&win_dirs.local_appdata, rel)),
+            owner: FileOwner::User,
+            backup_rel_prefix: format!("windows/localappdata/{rel}"),
+        });
+    }
+
+    Err(EnviumError::UnmappedFile(spec.src.clone()))
+}
+
+fn is_disallowed_windows_sync_root(path: &Path, win_dirs: &WindowsDirs) -> bool {
+    let roots = [
+        &win_dirs.user_profile,
+        &win_dirs.appdata,
+        &win_dirs.local_appdata,
+    ];
+    let norm = normalize_windows_cmp_key(path);
+    if roots.iter().any(|r| normalize_windows_cmp_key(r) == norm) {
+        return true;
+    }
+    path.parent().is_none()
 }
 
 fn collect_files_sorted(
@@ -276,7 +440,26 @@ fn expand_windows_dest(raw: &str, win_dirs: &WindowsDirs) -> Result<PathBuf> {
     if let Some(rest) = strip_prefix_ascii_case(&norm, "%LOCALAPPDATA%/") {
         return Ok(join_rel_path(&win_dirs.local_appdata, rest));
     }
-    Ok(PathBuf::from(trimmed))
+    if is_windows_absolute(&norm) {
+        return Ok(PathBuf::from(trimmed));
+    }
+    Err(EnviumError::UnsafePath(format!(
+        "Windows dest must be absolute or start with ~/, %USERPROFILE%/, %APPDATA%/, or %LOCALAPPDATA%/: {raw}"
+    )))
+}
+
+fn is_windows_absolute(norm: &str) -> bool {
+    let bytes = norm.as_bytes();
+    let drive_abs =
+        bytes.len() >= 3 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' && bytes[2] == b'/';
+    let unc_abs = norm.starts_with("//");
+    drive_abs || unc_abs
+}
+
+fn normalize_windows_cmp_key(path: &Path) -> String {
+    normalize_slashes(&path.to_string_lossy())
+        .trim_end_matches('/')
+        .to_ascii_lowercase()
 }
 
 fn strip_prefix_ascii_case<'a>(s: &'a str, prefix: &str) -> Option<&'a str> {
@@ -339,16 +522,32 @@ pub fn sha256_hex(bytes: &[u8]) -> String {
     hex::encode(hasher.finalize())
 }
 
-/// Deploys all resolved files to Windows and WSL with SHA-256 comparison and unified backups.
+/// Deploys all resolved files to Windows and WSL with SHA-256 comparison, unified backups,
+/// and optional pruning inside declared `[[sync_dirs]]`.
 pub fn apply_files<R: CommandRunner>(
     paths: &EnviumPaths,
     entries: &[ResolvedFileEntry],
+    sync_dirs: &[ResolvedSyncDir],
     wsl: &WslClient<'_, R>,
     wsl_user: &str,
     check_only: bool,
 ) -> Result<ApplyFilesReport> {
     let mut report = ApplyFilesReport::default();
-    let timestamp = Local::now().format("%Y%m%d-%H%M%S").to_string();
+    let base_ts = Local::now().format("%Y%m%d-%H%M%S-%3f").to_string();
+    let backup_root = unique_backup_dir(&paths.backups_dir, &base_ts);
+
+    let mut user_debian_paths = Vec::new();
+    let mut root_debian_paths = Vec::new();
+    for entry in entries {
+        if let DestLocation::Debian(remote_path) = &entry.dest {
+            match entry.owner {
+                FileOwner::User => user_debian_paths.push(remote_path.as_str()),
+                FileOwner::Root => root_debian_paths.push(remote_path.as_str()),
+            }
+        }
+    }
+    let user_hashes = wsl.batch_sha256(FileOwner::User, wsl_user, &user_debian_paths)?;
+    let root_hashes = wsl.batch_sha256(FileOwner::Root, wsl_user, &root_debian_paths)?;
 
     for entry in entries {
         let raw_src = fs::read(&entry.src_abs)?;
@@ -356,18 +555,31 @@ pub fn apply_files<R: CommandRunner>(
         let desired_hash = sha256_hex(&desired);
 
         let existing = match &entry.dest {
-            DestLocation::Windows(path) => read_windows_file(path)?,
+            DestLocation::Windows(path) => {
+                let bytes = read_windows_file(path)?;
+                if let Some(current) = &bytes {
+                    if sha256_hex(current) == desired_hash {
+                        report.unchanged += 1;
+                        continue;
+                    }
+                }
+                bytes
+            }
             DestLocation::Debian(remote_path) => {
-                wsl.read_file(entry.owner, wsl_user, remote_path)?
+                let hashes = match entry.owner {
+                    FileOwner::User => &user_hashes,
+                    FileOwner::Root => &root_hashes,
+                };
+                match hashes.get(remote_path.as_str()) {
+                    Some(Some(current_hash)) if current_hash == &desired_hash => {
+                        report.unchanged += 1;
+                        continue;
+                    }
+                    Some(None) => None,
+                    _ => wsl.read_file(entry.owner, wsl_user, remote_path)?,
+                }
             }
         };
-
-        if let Some(current) = &existing {
-            if sha256_hex(current) == desired_hash {
-                report.unchanged += 1;
-                continue;
-            }
-        }
 
         let dest_display = match &entry.dest {
             DestLocation::Windows(p) => p.display().to_string(),
@@ -399,12 +611,13 @@ pub fn apply_files<R: CommandRunner>(
             match action {
                 FileChangeAction::Create => report.created.push(dest_display),
                 FileChangeAction::Update => report.updated.push(dest_display),
+                FileChangeAction::Delete => {}
             }
             continue;
         }
 
         if let Some(old_bytes) = existing {
-            let backup_path = join_rel_path(&paths.backups_dir.join(&timestamp), &entry.backup_rel);
+            let backup_path = join_rel_path(&backup_root, &entry.backup_rel);
             if let Some(parent) = backup_path.parent() {
                 fs::create_dir_all(parent)?;
             }
@@ -428,10 +641,221 @@ pub fn apply_files<R: CommandRunner>(
         match action {
             FileChangeAction::Create => report.created.push(dest_display),
             FileChangeAction::Update => report.updated.push(dest_display),
+            FileChangeAction::Delete => {}
         }
     }
 
+    if !sync_dirs.is_empty() {
+        prune_sync_dirs(
+            entries,
+            sync_dirs,
+            &backup_root,
+            wsl,
+            wsl_user,
+            check_only,
+            &mut report,
+        )?;
+    }
+
+    if !check_only && !report.backups.is_empty() {
+        prune_old_backups(&paths.backups_dir, MAX_BACKUP_GENERATIONS)?;
+    }
+
     Ok(report)
+}
+
+fn unique_backup_dir(backups_dir: &Path, base_ts: &str) -> PathBuf {
+    let first = backups_dir.join(base_ts);
+    if !first.exists() {
+        return first;
+    }
+    for n in 1.. {
+        let candidate = backups_dir.join(format!("{base_ts}-{n}"));
+        if !candidate.exists() {
+            return candidate;
+        }
+    }
+    unreachable!()
+}
+
+/// Keeps only the `keep` newest timestamp directories under `backups_dir`.
+pub fn prune_old_backups(backups_dir: &Path, keep: usize) -> Result<usize> {
+    if !backups_dir.is_dir() {
+        return Ok(0);
+    }
+    let mut dirs: Vec<(String, PathBuf)> = Vec::new();
+    for entry in fs::read_dir(backups_dir)? {
+        let entry = entry?;
+        let path = entry.path();
+        if path.is_dir() {
+            if let Some(name) = entry.file_name().to_str() {
+                dirs.push((name.to_string(), path));
+            }
+        }
+    }
+    dirs.sort_by(|a, b| b.0.cmp(&a.0));
+    let mut removed = 0;
+    for (_, path) in dirs.into_iter().skip(keep) {
+        fs::remove_dir_all(&path)?;
+        removed += 1;
+    }
+    Ok(removed)
+}
+
+fn prune_sync_dirs<R: CommandRunner>(
+    entries: &[ResolvedFileEntry],
+    sync_dirs: &[ResolvedSyncDir],
+    backup_root: &Path,
+    wsl: &WslClient<'_, R>,
+    wsl_user: &str,
+    check_only: bool,
+    report: &mut ApplyFilesReport,
+) -> Result<()> {
+    let mut managed_windows = HashSet::<String>::new();
+    let mut managed_debian = HashSet::<String>::new();
+    for entry in entries {
+        match &entry.dest {
+            DestLocation::Windows(p) => {
+                managed_windows.insert(normalize_windows_cmp_key(p));
+            }
+            DestLocation::Debian(p) => {
+                managed_debian.insert(p.clone());
+            }
+        }
+    }
+
+    for sync_dir in sync_dirs {
+        match &sync_dir.dest {
+            DestLocation::Windows(root_dir) => {
+                let existing_files = list_windows_files_sorted(root_dir)?;
+                for file_path in existing_files {
+                    if managed_windows.contains(&normalize_windows_cmp_key(&file_path)) {
+                        continue;
+                    }
+                    let rel = file_path
+                        .strip_prefix(root_dir)
+                        .map_err(|_| EnviumError::UnsafePath(file_path.display().to_string()))?;
+                    let rel_str = normalize_slashes(&rel.to_string_lossy());
+                    let src_rel = format!("{}/{rel_str}", sync_dir.src_rel);
+                    let dest_display = file_path.display().to_string();
+                    let old_bytes = read_windows_file(&file_path)?.unwrap_or_default();
+                    let unified_diff = format_diff(&old_bytes, &[], &dest_display, "/dev/null");
+
+                    report.diffs.push(FileDiff {
+                        src_rel: src_rel.clone(),
+                        dest_display: dest_display.clone(),
+                        action: FileChangeAction::Delete,
+                        unified_diff,
+                    });
+                    report.changed_sources.insert(src_rel);
+                    report.deleted.push(dest_display);
+
+                    if !check_only {
+                        let backup_rel = format!("{}/{rel_str}", sync_dir.backup_rel_prefix);
+                        let backup_path = join_rel_path(backup_root, &backup_rel);
+                        if let Some(parent) = backup_path.parent() {
+                            fs::create_dir_all(parent)?;
+                        }
+                        fs::write(&backup_path, old_bytes)?;
+                        report.backups.push(backup_path);
+                        delete_windows_file_and_prune_empty_dirs(&file_path, root_dir)?;
+                    }
+                }
+            }
+            DestLocation::Debian(remote_root) => {
+                let prefix = format!("{}/", remote_root.trim_end_matches('/'));
+                let existing_files = wsl.list_files(sync_dir.owner, wsl_user, remote_root)?;
+                for remote_file in existing_files {
+                    if managed_debian.contains(&remote_file) {
+                        continue;
+                    }
+                    let rel_str = remote_file
+                        .strip_prefix(&prefix)
+                        .unwrap_or(remote_file.as_str());
+                    let src_rel = format!("{}/{rel_str}", sync_dir.src_rel);
+                    let dest_display = format!("{}:{remote_file}", wsl.distro());
+                    let old_bytes = wsl
+                        .read_file(sync_dir.owner, wsl_user, &remote_file)?
+                        .unwrap_or_default();
+                    let unified_diff = format_diff(&old_bytes, &[], &dest_display, "/dev/null");
+
+                    report.diffs.push(FileDiff {
+                        src_rel: src_rel.clone(),
+                        dest_display: dest_display.clone(),
+                        action: FileChangeAction::Delete,
+                        unified_diff,
+                    });
+                    report.changed_sources.insert(src_rel);
+                    report.deleted.push(dest_display);
+
+                    if !check_only {
+                        let backup_rel = format!("{}/{rel_str}", sync_dir.backup_rel_prefix);
+                        let backup_path = join_rel_path(backup_root, &backup_rel);
+                        if let Some(parent) = backup_path.parent() {
+                            fs::create_dir_all(parent)?;
+                        }
+                        fs::write(&backup_path, old_bytes)?;
+                        report.backups.push(backup_path);
+                        wsl.delete_file_and_prune_empty_dirs(
+                            sync_dir.owner,
+                            wsl_user,
+                            &remote_file,
+                            remote_root,
+                        )?;
+                    }
+                }
+            }
+        }
+    }
+
+    Ok(())
+}
+
+fn list_windows_files_sorted(root: &Path) -> Result<Vec<PathBuf>> {
+    if !root.exists() {
+        return Ok(Vec::new());
+    }
+    let root_meta = fs::symlink_metadata(root)?;
+    if root_meta.file_type().is_symlink() || !root_meta.is_dir() {
+        return Ok(Vec::new());
+    }
+    let mut out = Vec::new();
+    collect_windows_files_recursive(root, &mut out)?;
+    Ok(out)
+}
+
+fn collect_windows_files_recursive(dir: &Path, out: &mut Vec<PathBuf>) -> Result<()> {
+    let mut items: Vec<_> = fs::read_dir(dir)?.collect::<std::io::Result<Vec<_>>>()?;
+    items.sort_by_key(|entry| entry.file_name());
+    for entry in items {
+        let path = entry.path();
+        let meta = fs::symlink_metadata(&path)?;
+        if meta.file_type().is_symlink() {
+            continue;
+        }
+        if meta.is_dir() {
+            collect_windows_files_recursive(&path, out)?;
+        } else if meta.is_file() {
+            out.push(path);
+        }
+    }
+    Ok(())
+}
+
+fn delete_windows_file_and_prune_empty_dirs(file_path: &Path, stop_dir: &Path) -> Result<()> {
+    fs::remove_file(file_path)?;
+    let stop_key = normalize_windows_cmp_key(stop_dir);
+    let mut cur = file_path.parent();
+    while let Some(dir) = cur {
+        if normalize_windows_cmp_key(dir) == stop_key {
+            break;
+        }
+        if fs::remove_dir(dir).is_err() {
+            break;
+        }
+        cur = dir.parent();
+    }
+    Ok(())
 }
 
 fn read_windows_file(path: &Path) -> Result<Option<Vec<u8>>> {
@@ -446,7 +870,20 @@ fn read_windows_file(path: &Path) -> Result<Option<Vec<u8>>> {
 /// leaving a gap where the destination file is missing.
 pub fn atomic_write_file(path: &Path, bytes: &[u8]) -> Result<()> {
     if let Some(parent) = path.parent() {
+        if let Ok(meta) = fs::symlink_metadata(parent) {
+            if meta.file_type().is_symlink() {
+                return Err(EnviumError::UnsafePath(format!(
+                    "refusing to write through symlinked parent directory: {}",
+                    parent.display()
+                )));
+            }
+        }
         fs::create_dir_all(parent)?;
+    }
+    if let Ok(meta) = fs::symlink_metadata(path) {
+        if meta.file_type().is_symlink() {
+            fs::remove_file(path)?;
+        }
     }
     let file_name = path
         .file_name()

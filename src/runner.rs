@@ -97,6 +97,12 @@ pub trait CommandRunner: Send + Sync {
     fn run(&self, spec: &CommandSpec) -> Result<CommandOutput>;
 }
 
+impl<R: CommandRunner + ?Sized> CommandRunner for &R {
+    fn run(&self, spec: &CommandSpec) -> Result<CommandOutput> {
+        (**self).run(spec)
+    }
+}
+
 /// Production `CommandRunner` backed by `std::process::Command`.
 #[derive(Debug, Default, Clone, Copy)]
 pub struct SystemCommandRunner;

@@ -11,6 +11,7 @@ pub struct HooksReport {
     pub executed: Vec<String>,
     pub planned: Vec<String>,
     pub skipped: Vec<String>,
+    pub outputs: Vec<(String, String)>,
 }
 
 /// Determines whether a hook should trigger based on `when` and `watch`.
@@ -55,6 +56,7 @@ pub fn run_hooks<R: CommandRunner>(
             continue;
         }
 
+        eprintln!("==> Running hook: {}", hook.name);
         let output = match hook.target {
             FileTarget::Debian => wsl.run_shell(hook.user, wsl_user, &hook.command)?,
             FileTarget::Windows => runner.run(
@@ -79,6 +81,10 @@ pub fn run_hooks<R: CommandRunner>(
             });
         }
 
+        let stdout = output.stdout_str();
+        if !stdout.trim().is_empty() {
+            report.outputs.push((hook.name.clone(), stdout));
+        }
         report.executed.push(hook.name.clone());
     }
 

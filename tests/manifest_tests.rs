@@ -63,6 +63,19 @@ command = "bash -n ~/.bashrc"
                 vec!["bash-completion", "jq", "python3"]
             );
             assert_eq!(manifest.hooks.len(), 4);
+            assert_eq!(manifest.sync_dirs.len(), 2);
+            assert_eq!(
+                manifest
+                    .sync_dirs
+                    .iter()
+                    .map(|s| s.src.as_str())
+                    .collect::<Vec<_>>(),
+                vec![
+                    "debian/home/.gemini/config/plugins/env-core",
+                    "debian/home/.gemini/config/plugins/env-learning",
+                ]
+            );
+            assert!(manifest.hooks.iter().all(|h| h.when == HookWhen::OnChange));
 
             let win_dirs = envium::paths::WindowsDirs {
                 user_profile: std::path::PathBuf::from("C:/Users/mk"),
@@ -164,4 +177,30 @@ target = "debian"
 dest = "~/.bashrc.alt"
 "#;
     assert!(UserManifest::parse_str(dup, Path::new("envium.toml")).is_err());
+}
+
+#[test]
+fn validates_sync_dirs_schema() {
+    let unpaired = r#"
+[[sync_dirs]]
+src = "custom/dir"
+target = "debian"
+"#;
+    assert!(UserManifest::parse_str(unpaired, Path::new("envium.toml")).is_err());
+
+    let win_root = r#"
+[[sync_dirs]]
+src = "windows/appdata/Zed/themes"
+owner = "root"
+"#;
+    assert!(UserManifest::parse_str(win_root, Path::new("envium.toml")).is_err());
+
+    let dup_sync = r#"
+[[sync_dirs]]
+src = "debian/home/.gemini/config/plugins/env-core"
+
+[[sync_dirs]]
+src = "debian/home/.gemini/config/plugins/env-core/"
+"#;
+    assert!(UserManifest::parse_str(dup_sync, Path::new("envium.toml")).is_err());
 }

@@ -17,6 +17,8 @@ pub struct UserManifest {
     #[serde(default)]
     pub files: Vec<ExplicitFileMapping>,
     #[serde(default)]
+    pub sync_dirs: Vec<SyncDirSpec>,
+    #[serde(default)]
     pub hooks: Vec<HookSpec>,
 }
 
@@ -190,6 +192,16 @@ pub struct ExplicitFileMapping {
     pub line_ending: Option<LineEnding>,
 }
 
+/// Directory whose destination files outside the repository are backed up and pruned.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SyncDirSpec {
+    pub src: String,
+    pub target: Option<FileTarget>,
+    pub dest: Option<String>,
+    pub owner: Option<FileOwner>,
+}
+
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum HookWhen {
@@ -295,6 +307,45 @@ impl UserManifest {
                         message: format!("invalid POSIX mode `{mode}` for `{}`", mapping.src),
                     });
                 }
+            }
+        }
+
+        let mut seen_sync_dirs = HashSet::new();
+        for dir in &self.sync_dirs {
+            let trimmed_src = normalize_slashes(dir.src.trim())
+                .trim_end_matches('/')
+                .to_string();
+            validate_safe_rel_path(&trimmed_src)?;
+            if !seen_sync_dirs.insert(trimmed_src.clone()) {
+                return Err(EnviumError::InvalidManifest {
+                    path: path.to_path_buf(),
+                    message: format!("duplicate [[sync_dirs]] src `{}`", dir.src),
+                });
+            }
+            if dir.target.is_some() != dir.dest.is_some() {
+                return Err(EnviumError::InvalidManifest {
+                    path: path.to_path_buf(),
+                    message: format!(
+                        "[[sync_dirs]] `{}` must specify both `target` and `dest`, or neither",
+                        dir.src
+                    ),
+                });
+            }
+            if let Some(dest) = &dir.dest {
+                if dest.trim().is_empty() || contains_parent_dir(dest) {
+                    return Err(EnviumError::UnsafePath(dest.clone()));
+                }
+            }
+            let inferred_windows = dir.target == Some(FileTarget::Windows)
+                || (dir.target.is_none() && trimmed_src.starts_with("windows/"));
+            if inferred_windows && dir.owner == Some(FileOwner::Root) {
+                return Err(EnviumError::InvalidManifest {
+                    path: path.to_path_buf(),
+                    message: format!(
+                        "Windows [[sync_dirs]] `{}` cannot specify owner = \"root\"",
+                        dir.src
+                    ),
+                });
             }
         }
 

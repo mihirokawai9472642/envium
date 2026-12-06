@@ -193,4 +193,52 @@ fn self_update_rejects_checksum_mismatch_and_handles_404() {
     let dl_err = run_self_update(&paths, "0.1.0", &FailingDownloadFetcher, false).unwrap_err();
     assert!(dl_err.to_string().contains("network reset"));
     assert!(!paths.bin_dir.join("envium.exe.new").exists());
+
+    // HTTP / rate-limit errors on latest release check degrade to CheckFailed instead of aborting update.
+    struct HttpErrFetcher;
+    impl ReleaseFetcher for HttpErrFetcher {
+        fn fetch_latest_release(&self, _repo: &str) -> Result<ReleaseMetadata> {
+            Err(EnviumError::Http("HTTP 403 rate limit".into()))
+        }
+        fn download_text(&self, _url: &str) -> Result<String> {
+            unreachable!()
+        }
+        fn download_to_file_with_sha256(&self, _url: &str, _dest: &Path) -> Result<String> {
+            unreachable!()
+        }
+    }
+    assert_eq!(
+        run_self_update(&paths, "0.1.0", &HttpErrFetcher, false).unwrap(),
+        SelfUpdateStatus::CheckFailed {
+            reason: "HTTP 403 rate limit".into()
+        }
+    );
+
+    // Older release tag returns UpToDate.
+    let older_fetcher = MockFetcher {
+        release: Ok(ReleaseMetadata {
+            tag_name: "v0.1.0".into(),
+            assets: vec![],
+        }),
+        texts: HashMap::new(),
+        blobs: HashMap::new(),
+    };
+    assert_eq!(
+        run_self_update(&paths, "0.2.0", &older_fetcher, false).unwrap(),
+        SelfUpdateStatus::UpToDate {
+            current: "0.2.0".into()
+        }
+    );
+
+    // Newer release missing expected asset returns an error.
+    let missing_asset_fetcher = MockFetcher {
+        release: Ok(ReleaseMetadata {
+            tag_name: "v0.3.0".into(),
+            assets: vec![],
+        }),
+        texts: HashMap::new(),
+        blobs: HashMap::new(),
+    };
+    let asset_err = run_self_update(&paths, "0.1.0", &missing_asset_fetcher, false).unwrap_err();
+    assert!(asset_err.to_string().contains("missing asset"));
 }

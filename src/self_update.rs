@@ -1,6 +1,7 @@
 use std::fs::{self, File};
 use std::io::{Read, Write};
 use std::path::Path;
+use std::time::Duration;
 
 use semver::Version;
 use serde::Deserialize;
@@ -31,6 +32,7 @@ pub enum SelfUpdateStatus {
     UpdateAvailable { current: String, latest: String },
     Updated { from: String, to: String },
     NoReleasePublished,
+    CheckFailed { reason: String },
 }
 
 pub trait ReleaseFetcher {
@@ -64,8 +66,11 @@ impl Default for GitHubReleaseFetcher {
 
 impl GitHubReleaseFetcher {
     pub fn new() -> Self {
+        let config = ureq::Agent::config_builder()
+            .timeout_global(Some(Duration::from_secs(30)))
+            .build();
         Self {
-            agent: ureq::Agent::new_with_defaults(),
+            agent: ureq::Agent::new_with_config(config),
         }
     }
 }
@@ -86,7 +91,7 @@ impl ReleaseFetcher for GitHubReleaseFetcher {
                 return Err(EnviumError::NoReleasePublished(repo.to_string()));
             }
             Err(err) => {
-                return Err(EnviumError::Platform(format!(
+                return Err(EnviumError::Http(format!(
                     "GitHub API request failed: {err}"
                 )))
             }
@@ -95,7 +100,7 @@ impl ReleaseFetcher for GitHubReleaseFetcher {
         let parsed: GitHubReleaseApi = resp
             .body_mut()
             .read_json()
-            .map_err(|err| EnviumError::Platform(format!("invalid GitHub release JSON: {err}")))?;
+            .map_err(|err| EnviumError::Http(format!("invalid GitHub release JSON: {err}")))?;
 
         Ok(ReleaseMetadata {
             tag_name: parsed.tag_name,
@@ -116,11 +121,11 @@ impl ReleaseFetcher for GitHubReleaseFetcher {
             .get(url)
             .header("User-Agent", concat!("envium/", env!("CARGO_PKG_VERSION")))
             .call()
-            .map_err(|err| EnviumError::Platform(format!("download failed for {url}: {err}")))?;
+            .map_err(|err| EnviumError::Http(format!("download failed for {url}: {err}")))?;
 
         resp.body_mut()
             .read_to_string()
-            .map_err(|err| EnviumError::Platform(format!("failed reading {url}: {err}")))
+            .map_err(|err| EnviumError::Http(format!("failed reading {url}: {err}")))
     }
 
     fn download_to_file_with_sha256(&self, url: &str, dest: &Path) -> Result<String> {
@@ -129,7 +134,7 @@ impl ReleaseFetcher for GitHubReleaseFetcher {
             .get(url)
             .header("User-Agent", concat!("envium/", env!("CARGO_PKG_VERSION")))
             .call()
-            .map_err(|err| EnviumError::Platform(format!("download failed for {url}: {err}")))?;
+            .map_err(|err| EnviumError::Http(format!("download failed for {url}: {err}")))?;
 
         if let Some(parent) = dest.parent() {
             fs::create_dir_all(parent)?;
@@ -168,6 +173,7 @@ pub fn run_self_update(
     let release = match fetcher.fetch_latest_release(GITHUB_REPO) {
         Ok(meta) => meta,
         Err(EnviumError::NoReleasePublished(_)) => return Ok(SelfUpdateStatus::NoReleasePublished),
+        Err(EnviumError::Http(reason)) => return Ok(SelfUpdateStatus::CheckFailed { reason }),
         Err(err) => return Err(err),
     };
 
@@ -264,8 +270,10 @@ pub fn swap_executable(current_exe: &Path, new_exe: &Path, old_exe: &Path) -> Re
 
 pub fn normalize_tag_version(raw: &str) -> Result<Version> {
     let trimmed = raw.trim().trim_start_matches('v');
-    Version::parse(trimmed)
-        .map_err(|err| EnviumError::Platform(format!("invalid semver `{raw}`: {err}")))
+    Version::parse(trimmed).map_err(|err| EnviumError::InvalidVersion {
+        raw: raw.to_string(),
+        reason: err.to_string(),
+    })
 }
 
 pub fn parse_sha256sums(contents: &str, asset_name: &str) -> Option<String> {

@@ -132,7 +132,7 @@ mod imp {
                 "-NoProfile",
                 "-NonInteractive",
                 "-Command",
-                "$s = Get-Service -Name ssh-agent -ErrorAction Stop; Write-Output \"$($s.StartType)|$($s.Status)\"",
+                "$s = Get-Service -Name ssh-agent -ErrorAction SilentlyContinue; if ($null -eq $s) { Write-Output 'MISSING' } else { Write-Output \"$($s.StartType)|$($s.Status)\" }",
             ])
             .output()?;
         if !query.status.success() {
@@ -144,6 +144,15 @@ mod imp {
         }
 
         let state = String::from_utf8_lossy(&query.stdout).trim().to_string();
+        if state == "MISSING" {
+            if !enabled {
+                return Ok(());
+            }
+            return Err(EnviumError::SshAgentVerification {
+                provider: "openssh".to_string(),
+                reason: "Windows ssh-agent service is not installed. Install the Windows OpenSSH Client optional feature (or run in an elevated PowerShell: `Add-WindowsCapability -Online -Name OpenSSH.Client~~~~0.0.1.0`), then re-run `envium init`.".to_string(),
+            });
+        }
         let mut parts = state.split('|');
         let start_type = parts.next().unwrap_or("");
         let status = parts.next().unwrap_or("");

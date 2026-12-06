@@ -1,0 +1,48 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install MinGW cross-compiler
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends gcc-mingw-w64-x86-64
+
+      - name: Install Rust toolchain components
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+          targets: x86_64-pc-windows-gnu
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Verify tests and Windows build
+        run: |
+          cargo test
+          cargo clippy --target x86_64-pc-windows-gnu --all-targets -- -D warnings
+          cargo build --release --target x86_64-pc-windows-gnu
+
+      - name: Prepare release artifacts
+        run: |
+          mkdir -p dist
+          cp target/x86_64-pc-windows-gnu/release/envium.exe dist/envium-x86_64-pc-windows-gnu.exe
+          (cd dist && sha256sum envium-x86_64-pc-windows-gnu.exe > SHA256SUMS)
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "$GITHUB_REF_NAME" \
+            dist/envium-x86_64-pc-windows-gnu.exe \
+            dist/SHA256SUMS \
+            --title "$GITHUB_REF_NAME" \
+            --generate-notes

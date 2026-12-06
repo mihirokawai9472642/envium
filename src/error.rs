@@ -53,6 +53,15 @@ pub enum EnviumError {
     #[error("platform operation is unsupported on this OS: {0}")]
     UnsupportedPlatform(String),
 
+    #[error("HTTP request failed: {0}")]
+    Http(String),
+
+    #[error("invalid version `{raw}`: {reason}")]
+    InvalidVersion { raw: String, reason: String },
+
+    #[error("interactive prompt failed: {0}")]
+    Prompt(String),
+
     #[error("platform operation failed: {0}")]
     Platform(String),
 

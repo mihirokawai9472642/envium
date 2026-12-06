@@ -1,3 +1,5 @@
+use std::collections::BTreeMap;
+
 use crate::error::{EnviumError, Result};
 use crate::manifest::FileOwner;
 use crate::runner::{CommandOutput, CommandRunner, CommandSpec};
@@ -181,13 +183,97 @@ impl<'a, R: CommandRunner> WslClient<'a, R> {
         mode: Option<&str>,
     ) -> Result<()> {
         let exec_user = effective_user(owner, wsl_user);
-        let script = r#"set -eu; dst="$1"; mode="${2:-644}"; dir=$(dirname "$dst"); if [ -L "$dir" ]; then printf 'Refusing to write through symlinked parent directory: %s\n' "$dir" >&2; exit 1; fi; mkdir -p "$dir"; if [ -L "$dst" ]; then rm -f "$dst"; fi; tmp=$(mktemp "$dir/.envium.XXXXXX"); cat > "$tmp"; chmod "$mode" "$tmp"; mv -f "$tmp" "$dst""#;
+        let script = r#"set -eu; dst="$1"; mode="${2:-644}"; dir=$(dirname "$dst"); if [ -L "$dir" ]; then printf 'Refusing to write through symlinked parent directory: %s\n' "$dir" >&2; exit 1; fi; mkdir -p "$dir"; if [ -L "$dst" ]; then rm -f "$dst"; fi; tmp=$(mktemp "$dir/.envium.XXXXXX"); trap 'rm -f "${tmp-}"' EXIT; cat > "$tmp"; chmod "$mode" "$tmp"; mv -f "$tmp" "$dst"; trap - EXIT"#;
         let mut args = vec!["sh", "-c", script, "_", remote_path];
         if let Some(m) = mode {
             args.push(m);
         }
         let output = self.run_in_distro(exec_user, &args, Some(bytes.to_vec()))?;
         output.ensure_success("wsl.exe write_file")
+    }
+
+    /// Queries SHA-256 digests for many WSL files in batched `wsl.exe` invocations.
+    ///
+    /// Returns `None` for missing paths, `Some("SYMLINK")` for symlinks, or lowercase hex digests.
+    pub fn batch_sha256(
+        &self,
+        owner: FileOwner,
+        wsl_user: &str,
+        remote_paths: &[&str],
+    ) -> Result<BTreeMap<String, Option<String>>> {
+        let mut out = BTreeMap::new();
+        if remote_paths.is_empty() {
+            return Ok(out);
+        }
+
+        let exec_user = effective_user(owner, wsl_user);
+        let script = r#"set -eu; for p in "$@"; do if [ -L "$p" ]; then printf 'SYMLINK\n'; elif [ -f "$p" ]; then h=$(sha256sum < "$p"); printf '%s\n' "${h%% *}"; else printf 'MISSING\n'; fi; done"#;
+
+        for chunk in remote_paths.chunks(128) {
+            let mut args = Vec::with_capacity(4 + chunk.len());
+            args.extend(["sh", "-c", script, "_"]);
+            args.extend(chunk.iter().copied());
+            let output = self.run_in_distro(exec_user, &args, None)?;
+            output.ensure_success("wsl.exe batch_sha256")?;
+
+            let stdout = output.stdout_str();
+            let lines: Vec<&str> = stdout.lines().map(str::trim).collect();
+            if lines.len() != chunk.len() {
+                return Err(EnviumError::Platform(format!(
+                    "batch_sha256 expected {} line(s), got {}",
+                    chunk.len(),
+                    lines.len()
+                )));
+            }
+
+            for (&path, line) in chunk.iter().zip(lines.iter()) {
+                let value = match *line {
+                    "MISSING" => None,
+                    other => Some(other.to_ascii_lowercase()),
+                };
+                out.insert(path.to_string(), value);
+            }
+        }
+
+        Ok(out)
+    }
+
+    /// Lists regular files recursively inside a WSL directory (sorted POSIX paths).
+    pub fn list_files(
+        &self,
+        owner: FileOwner,
+        wsl_user: &str,
+        remote_dir: &str,
+    ) -> Result<Vec<String>> {
+        let exec_user = effective_user(owner, wsl_user);
+        let script = r#"set -eu; if [ -L "$1" ] || [ ! -d "$1" ]; then exit 0; fi; find "$1" -type f | LC_ALL=C sort"#;
+        let output = self.run_in_distro(exec_user, &["sh", "-c", script, "_", remote_dir], None)?;
+        output.ensure_success("wsl.exe list_files")?;
+        Ok(output
+            .stdout_str()
+            .lines()
+            .map(str::trim)
+            .filter(|l| !l.is_empty())
+            .map(ToOwned::to_owned)
+            .collect())
+    }
+
+    /// Deletes a file inside WSL and prunes empty parent directories up to `stop_dir`.
+    pub fn delete_file_and_prune_empty_dirs(
+        &self,
+        owner: FileOwner,
+        wsl_user: &str,
+        remote_path: &str,
+        stop_dir: &str,
+    ) -> Result<()> {
+        let exec_user = effective_user(owner, wsl_user);
+        let script = r#"set -eu; rm -f -- "$1"; d=$(dirname -- "$1"); stop="${2%/}"; while [ "$d" != "$stop" ] && [ "$d" != "/" ] && [ "$d" != "." ]; do rmdir -- "$d" 2>/dev/null || break; d=$(dirname -- "$d"); done"#;
+        let output = self.run_in_distro(
+            exec_user,
+            &["sh", "-c", script, "_", remote_path, stop_dir],
+            None,
+        )?;
+        output.ensure_success("wsl.exe delete_file")
     }
 
     /// Executes a shell command inside WSL under either `root` or `<wsl_user>`.

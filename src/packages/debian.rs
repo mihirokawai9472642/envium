@@ -13,6 +13,7 @@ pub struct DebianSyncReport {
     pub upgradable_packages: Vec<String>,
     pub installed_packages: Vec<String>,
     pub enabled_extrepos: Vec<String>,
+    pub updated_extrepos: Vec<String>,
     pub upgraded_packages: Vec<String>,
 }
 
@@ -84,6 +85,18 @@ pub fn sync<R: CommandRunner>(
         report.enabled_extrepos.push(repo_name.clone());
     }
 
+    // Refresh already-enabled extrepo metadata and keys before `apt-get update`.
+    for repo_name in &plan.debian_extrepos {
+        if !missing_extrepos.contains(repo_name) {
+            run_root_shell(
+                wsl,
+                wsl_user,
+                &format!("DEBIAN_FRONTEND=noninteractive extrepo update {repo_name}"),
+            )?;
+            report.updated_extrepos.push(repo_name.clone());
+        }
+    }
+
     // 3. Refresh apt metadata across all enabled repositories.
     run_root_shell(
         wsl,
@@ -119,12 +132,12 @@ pub fn sync<R: CommandRunner>(
         )?;
     }
 
-    // 6. Upgrade installed apt packages cleanly.
+    // 6. Upgrade installed apt packages cleanly without overwriting local config prompts.
     let upgradable_before = simulate_apt_upgrades(wsl, wsl_user)?;
     run_root_shell(
         wsl,
         wsl_user,
-        "DEBIAN_FRONTEND=noninteractive apt-get upgrade -y",
+        r#"DEBIAN_FRONTEND=noninteractive apt-get upgrade -y -o Dpkg::Options::="--force-confdef" -o Dpkg::Options::="--force-confold""#,
     )?;
     report.upgraded_packages = upgradable_before;
 

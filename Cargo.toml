@@ -1,0 +1,38 @@
+[package]
+name = "envium"
+version = "0.1.0"
+edition = "2021"
+description = "Opinionated Windows + WSL (Debian) development environment manager"
+license = "MIT"
+
+[lib]
+name = "envium"
+path = "src/lib.rs"
+
+[[bin]]
+name = "envium"
+path = "src/main.rs"
+
+[dependencies]
+chrono = { version = "0.4", default-features = false, features = ["clock"] }
+clap = { version = "4", features = ["derive"] }
+dialoguer = "0.11"
+hex = "0.4"
+semver = "1"
+serde = { version = "1", features = ["derive"] }
+sha2 = "0.10"
+similar = "2"
+thiserror = "2"
+toml = "0.8"
+ureq = { version = "3", features = ["json", "rustls", "rustls-webpki-roots"] }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.59", features = [
+    "Win32_Foundation",
+    "Win32_Storage_FileSystem",
+    "Win32_System_Registry",
+    "Win32_UI_WindowsAndMessaging",
+] }
+
+[dev-dependencies]
+tempfile = "3"

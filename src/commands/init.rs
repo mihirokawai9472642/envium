@@ -1,0 +1,317 @@
+use std::fs;
+use std::path::Path;
+
+use dialoguer::{Input, Select};
+
+use crate::cli::{ApplyArgs, InitArgs, UpdateArgs};
+use crate::commands::apply::{self, ApplyReport};
+use crate::commands::update::{self, UpdateReport};
+use crate::config::{is_valid_linux_username, MachineConfig};
+use crate::error::{EnviumError, Result};
+use crate::manifest::UserManifest;
+use crate::packages::{winget, BASE_WINDOWS_PACKAGE_ID};
+use crate::paths::{EnviumPaths, WindowsDirs};
+use crate::platform::WindowsPlatform;
+use crate::runner::{CommandOutput, CommandRunner, CommandSpec};
+use crate::self_update::{self, ReleaseFetcher};
+use crate::ssh_agent::{self, SshAgentProvider, SshAgentStatus};
+use crate::wsl::{WslClient, DEFAULT_DISTRO};
+use crate::wsl_ssh::{WindowsSshExeBridge, WslSshBridge};
+
+const WINDOWS_GIT_SSH_COMMAND: &str =
+    "C:/Windows/System32/OpenSSH/ssh.exe -o StrictHostKeyChecking=accept-new -o BatchMode=yes";
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InitReport {
+    pub path_added: bool,
+    pub ssh_agent_status: SshAgentStatus,
+    pub repo_cloned: bool,
+    pub wsl_installed_now: bool,
+    pub wsl_user: String,
+    pub user_created: bool,
+    pub docker_group_added: bool,
+    pub update_report: UpdateReport,
+    pub apply_report: ApplyReport,
+}
+
+/// Runs `envium init` interactively (or via flags) and prints setup progress.
+pub fn run(
+    args: &InitArgs,
+    paths: &EnviumPaths,
+    win_dirs: &WindowsDirs,
+    platform: &dyn WindowsPlatform,
+    runner: &dyn CommandRunner,
+    fetcher: &dyn ReleaseFetcher,
+) -> Result<()> {
+    let current_exe = std::env::current_exe().ok();
+    let report = run_with(
+        args,
+        paths,
+        win_dirs,
+        current_exe.as_deref(),
+        platform,
+        runner,
+        fetcher,
+    )?;
+    if report.user_created {
+        println!(
+            "Created WSL user `{}`. Set a password with `wsl -d Debian -u root passwd {}` if you need interactive sudo.",
+            report.wsl_user, report.wsl_user
+        );
+    }
+    update::print_report(false, &report.update_report);
+    apply::print_report(false, &report.apply_report);
+    println!(
+        "init complete (PATH added: {}, repo cloned: {}, docker group added: {})",
+        report.path_added, report.repo_cloned, report.docker_group_added
+    );
+    Ok(())
+}
+
+/// Idempotently initializes `~/.envium`, Windows tooling, SSH agent, `repo/`, WSL Debian,
+/// and executes the initial `update` -> `apply`.
+pub fn run_with<R: CommandRunner + ?Sized>(
+    args: &InitArgs,
+    paths: &EnviumPaths,
+    win_dirs: &WindowsDirs,
+    current_exe: Option<&Path>,
+    platform: &dyn WindowsPlatform,
+    runner: &R,
+    fetcher: &dyn ReleaseFetcher,
+) -> Result<InitReport> {
+    let existing_config = if paths.config_path.exists() {
+        Some(MachineConfig::load(&paths.config_path)?)
+    } else {
+        None
+    };
+
+    let config = resolve_init_config(args, existing_config.as_ref(), paths)?;
+
+    paths.ensure_dirs()?;
+    if let Some(running_exe) = current_exe {
+        install_self_binary(running_exe, paths)?;
+    }
+
+    let path_added = platform.ensure_user_path_contains(&paths.bin_dir)?;
+    config.save(&paths.config_path)?;
+
+    let runner_ref = RunnerRef(runner);
+    winget::ensure_installed(&runner_ref, BASE_WINDOWS_PACKAGE_ID)?;
+    let ssh_agent_status =
+        ssh_agent::configure_and_verify(config.ssh_agent, &runner_ref, platform)?;
+    if matches!(ssh_agent_status, SshAgentStatus::NoKeysLoaded) {
+        eprintln!(
+            "Warning: {} is reachable but no SSH keys are currently loaded.",
+            config.ssh_agent.display_name()
+        );
+    }
+
+    let repo_cloned = ensure_repo_cloned(&runner_ref, &config.repo_url, &paths.repo_dir)?;
+    UserManifest::load(&paths.manifest_path())?;
+
+    let wsl = WslClient::new(&runner_ref, &config.distro);
+    let mut wsl_installed_now = false;
+    if !wsl.is_installed()? {
+        wsl.install_distro()?;
+        wsl_installed_now = true;
+    }
+    if !wsl.is_ready()? {
+        return Err(EnviumError::WslRebootRequired(
+            "Debian is registered but not initialized yet. Reboot Windows if WSL was just enabled, or run `wsl -d Debian` once to finish first-time setup, then re-run `envium init`."
+                .to_string(),
+        ));
+    }
+
+    let user_created = wsl.ensure_user(&config.wsl_user)?;
+    let conf_changed = wsl.ensure_wsl_conf(&config.wsl_user)?;
+    if conf_changed || !wsl.is_systemd_running()? {
+        wsl.shutdown()?;
+        if !wsl.is_systemd_running()? {
+            return Err(EnviumError::WslRebootRequired(
+                "systemd is not running yet after configuring /etc/wsl.conf. Reboot Windows if required, then re-run `envium init`."
+                    .to_string(),
+            ));
+        }
+    }
+
+    let update_report = update::run_with(&UpdateArgs { check: false }, paths, runner, fetcher)?;
+
+    let docker_group_added = wsl.ensure_docker_group(&config.wsl_user)?;
+    if docker_group_added {
+        wsl.terminate()?;
+    }
+
+    WindowsSshExeBridge.verify(&wsl, &config.wsl_user)?;
+
+    let apply_report = apply::run_with(&ApplyArgs { check: false }, paths, win_dirs, runner)?;
+
+    Ok(InitReport {
+        path_added,
+        ssh_agent_status,
+        repo_cloned,
+        wsl_installed_now,
+        wsl_user: config.wsl_user,
+        user_created,
+        docker_group_added,
+        update_report,
+        apply_report,
+    })
+}
+
+fn resolve_init_config(
+    args: &InitArgs,
+    existing: Option<&MachineConfig>,
+    paths: &EnviumPaths,
+) -> Result<MachineConfig> {
+    let default_repo = args
+        .repo_url
+        .clone()
+        .or_else(|| existing.map(|c| c.repo_url.clone()));
+    let default_user = args
+        .wsl_user
+        .clone()
+        .or_else(|| existing.map(|c| c.wsl_user.clone()))
+        .or_else(current_os_username);
+    let default_agent = args.ssh_agent.or_else(|| existing.map(|c| c.ssh_agent));
+
+    if args.non_interactive {
+        let repo_url = default_repo.ok_or_else(|| EnviumError::InvalidConfig {
+            path: paths.config_path.clone(),
+            message: "--repo-url is required in --non-interactive mode".to_string(),
+        })?;
+        let wsl_user = default_user.ok_or_else(|| EnviumError::InvalidConfig {
+            path: paths.config_path.clone(),
+            message: "--wsl-user is required in --non-interactive mode".to_string(),
+        })?;
+        let ssh_agent = default_agent.unwrap_or(SshAgentProvider::Openssh);
+        let cfg = MachineConfig {
+            repo_url,
+            wsl_user,
+            distro: DEFAULT_DISTRO.to_string(),
+            ssh_agent,
+        };
+        cfg.validate(&paths.config_path)?;
+        return Ok(cfg);
+    }
+
+    let repo_url: String = match args.repo_url.clone() {
+        Some(val) => val,
+        None => {
+            let mut prompt = Input::<String>::new().with_prompt("user.envium Git repository URL");
+            if let Some(def) = default_repo {
+                prompt = prompt.default(def);
+            }
+            prompt
+                .interact_text()
+                .map_err(|err| EnviumError::Platform(format!("interactive prompt failed: {err}")))?
+        }
+    };
+
+    let wsl_user: String = match args.wsl_user.clone() {
+        Some(val) => val,
+        None => {
+            let mut prompt = Input::<String>::new().with_prompt("WSL Debian username");
+            if let Some(def) = default_user.filter(|u| is_valid_linux_username(u)) {
+                prompt = prompt.default(def);
+            }
+            prompt
+                .interact_text()
+                .map_err(|err| EnviumError::Platform(format!("interactive prompt failed: {err}")))?
+        }
+    };
+
+    let ssh_agent = match args.ssh_agent {
+        Some(val) => val,
+        None => {
+            let providers = [
+                SshAgentProvider::Openssh,
+                SshAgentProvider::OnePassword,
+                SshAgentProvider::Bitwarden,
+                SshAgentProvider::Keeper,
+            ];
+            let labels: Vec<&str> = providers.iter().map(|p| p.display_name()).collect();
+            let default_idx = default_agent
+                .and_then(|d| providers.iter().position(|p| *p == d))
+                .unwrap_or(0);
+            let idx = Select::new()
+                .with_prompt("Windows SSH Agent provider")
+                .items(&labels)
+                .default(default_idx)
+                .interact()
+                .map_err(|err| {
+                    EnviumError::Platform(format!("interactive prompt failed: {err}"))
+                })?;
+            providers[idx]
+        }
+    };
+
+    let cfg = MachineConfig {
+        repo_url,
+        wsl_user,
+        distro: DEFAULT_DISTRO.to_string(),
+        ssh_agent,
+    };
+    cfg.validate(&paths.config_path)?;
+    Ok(cfg)
+}
+
+fn current_os_username() -> Option<String> {
+    std::env::var("USERNAME")
+        .or_else(|_| std::env::var("USER"))
+        .ok()
+        .map(|s| s.to_ascii_lowercase())
+        .filter(|s| is_valid_linux_username(s))
+}
+
+fn install_self_binary(running_exe: &Path, paths: &EnviumPaths) -> Result<()> {
+    if !running_exe.is_file() || running_exe == paths.exe_path {
+        return Ok(());
+    }
+    let staged = paths.bin_dir.join("envium.exe.init-tmp");
+    fs::copy(running_exe, &staged)?;
+    self_update::swap_executable(&paths.exe_path, &staged, &paths.old_exe_path)?;
+    Ok(())
+}
+
+fn ensure_repo_cloned(runner: &dyn CommandRunner, repo_url: &str, repo_dir: &Path) -> Result<bool> {
+    if repo_dir.join(".git").exists() {
+        return Ok(false);
+    }
+    if repo_dir.exists() {
+        let mut entries = fs::read_dir(repo_dir)?;
+        if entries.next().is_some() {
+            return Err(EnviumError::Platform(format!(
+                "{} exists and is not an empty or git-initialized directory",
+                repo_dir.display()
+            )));
+        }
+    }
+    let git_program = resolve_git_program();
+    let dest_str = repo_dir.to_string_lossy().into_owned();
+    let output = runner.run(
+        &CommandSpec::new(git_program)
+            .env("GIT_SSH_COMMAND", WINDOWS_GIT_SSH_COMMAND)
+            .args(["clone", repo_url, &dest_str]),
+    )?;
+    output.ensure_success("git.exe clone")?;
+    Ok(true)
+}
+
+fn resolve_git_program() -> &'static str {
+    #[cfg(windows)]
+    {
+        const DEFAULT_WIN_GIT: &str = r"C:\Program Files\Git\cmd\git.exe";
+        if Path::new(DEFAULT_WIN_GIT).is_file() {
+            return DEFAULT_WIN_GIT;
+        }
+    }
+    "git.exe"
+}
+
+struct RunnerRef<'a, R: ?Sized>(&'a R);
+
+impl<R: CommandRunner + ?Sized> CommandRunner for RunnerRef<'_, R> {
+    fn run(&self, spec: &CommandSpec) -> Result<CommandOutput> {
+        self.0.run(spec)
+    }
+}

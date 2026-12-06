@@ -1,0 +1,14 @@
+services:
+  dev:
+    build: .
+    user: "1000:1000"
+    volumes:
+      - .:/workspace
+      - cargo-registry:/cargo/registry
+      - cargo-git:/cargo/git
+    working_dir: /workspace
+    command: sleep infinity
+
+volumes:
+  cargo-registry:
+  cargo-git:

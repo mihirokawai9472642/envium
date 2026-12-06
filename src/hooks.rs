@@ -1,0 +1,83 @@
+use std::collections::HashSet;
+use std::path::Path;
+
+use crate::error::{EnviumError, Result};
+use crate::manifest::{normalize_slashes, FileTarget, HookSpec, HookWhen};
+use crate::runner::{CommandRunner, CommandSpec};
+use crate::wsl::WslClient;
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct HooksReport {
+    pub executed: Vec<String>,
+    pub planned: Vec<String>,
+    pub skipped: Vec<String>,
+}
+
+/// Determines whether a hook should trigger based on `when` and `watch`.
+pub fn should_run_hook(hook: &HookSpec, changed_sources: &HashSet<String>) -> bool {
+    match hook.when {
+        HookWhen::Always => true,
+        HookWhen::OnChange => {
+            if hook.watch.is_empty() {
+                !changed_sources.is_empty()
+            } else {
+                hook.watch
+                    .iter()
+                    .any(|w| changed_sources.contains(&normalize_slashes(w)))
+            }
+        }
+    }
+}
+
+/// Evaluates and runs matching `[[hooks]]` sequentially, failing fast on errors.
+pub fn run_hooks<R: CommandRunner>(
+    hooks: &[HookSpec],
+    changed_sources: &HashSet<String>,
+    repo_dir: &Path,
+    runner: &R,
+    wsl: &WslClient<'_, R>,
+    wsl_user: &str,
+    check_only: bool,
+) -> Result<HooksReport> {
+    let mut report = HooksReport::default();
+
+    for hook in hooks {
+        if !should_run_hook(hook, changed_sources) {
+            report.skipped.push(hook.name.clone());
+            continue;
+        }
+
+        if check_only {
+            report.planned.push(hook.name.clone());
+            continue;
+        }
+
+        let output = match hook.target {
+            FileTarget::Debian => wsl.run_shell(hook.user, wsl_user, &hook.command)?,
+            FileTarget::Windows => runner.run(
+                &CommandSpec::new("powershell.exe")
+                    .args([
+                        "-NoProfile",
+                        "-NonInteractive",
+                        "-ExecutionPolicy",
+                        "Bypass",
+                        "-Command",
+                        &hook.command,
+                    ])
+                    .cwd(repo_dir),
+            )?,
+        };
+
+        if !output.success() {
+            let stderr = output.stderr_str().trim().to_string();
+            return Err(EnviumError::HookFailed {
+                name: hook.name.clone(),
+                reason: format!("exit code {}: {stderr}", output.status_code),
+            });
+        }
+
+        report.executed.push(hook.name.clone());
+    }
+
+    Ok(report)
+}
